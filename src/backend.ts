@@ -13,7 +13,15 @@
  * - `secret_fill`: the page origin must equal `expectedOrigin` exactly, the
  *   value comes from a `desk-secret` provider, goes straight into the field,
  *   and never appears in a result, error, log or screenshot;
- * - screenshots mask every password field.
+ * - screenshots mask every password field;
+ * - the "Steward in control" indicator inside the browser, with a Stop
+ *   button that presses the desk kill switch (`indicator.ts`);
+ * - when an action is aborted (the kill switch, or the caller gave up), the
+ *   page stops loading, so a navigation in flight does not finish.
+ *
+ * Chromium runs with its sandbox on. `sandbox: false` turns it off, for a
+ * host that cannot run it (some containers); the plugin reads that from the
+ * `desk-browser.sandbox` setting.
  *
  * Downloads and service workers are off: a desk does not save files through
  * the browser (file actions go through the workspace folder), and a service
@@ -36,6 +44,7 @@ import {
   type Page,
 } from "playwright-core";
 
+import { BrowserIndicator, type DeskIndicatorState } from "./indicator.js";
 import {
   collectInPage,
   newRefAttribute,
@@ -88,6 +97,8 @@ export interface LaunchOptions {
   proxy?: string;
   /** Proxy sign-in (a cloud desk's id and egress token). Only with `proxy`. */
   proxyCredentials?: ProxyCredentials;
+  /** Chromium's sandbox. On unless this is false. */
+  sandbox?: boolean;
 }
 
 export interface ProxyCredentials {
@@ -110,9 +121,13 @@ export type Launcher = (
   options: LaunchOptions,
 ) => Promise<BrowserContext>;
 
-export const defaultLauncher: Launcher = (profileFolder, options) =>
-  chromium.launchPersistentContext(profileFolder, {
+/** The Playwright options `defaultLauncher` starts the browser with. */
+export function persistentContextOptions(options: LaunchOptions) {
+  return {
     headless: options.headless,
+    // Playwright turns Chromium's sandbox off by default. A browser an AI
+    // agent drives across arbitrary sites on a person's machine keeps it.
+    chromiumSandbox: options.sandbox !== false,
     ...(options.executablePath
       ? { executablePath: options.executablePath }
       : {}),
@@ -127,8 +142,22 @@ export const defaultLauncher: Launcher = (profileFolder, options) =>
       : {}),
     viewport: BROWSER_LIMITS.viewport,
     acceptDownloads: false,
-    serviceWorkers: "block",
-  });
+    serviceWorkers: "block" as const,
+  };
+}
+
+export const defaultLauncher: Launcher = (profileFolder, options) =>
+  chromium.launchPersistentContext(
+    profileFolder,
+    persistentContextOptions(options),
+  );
+
+/**
+ * Chromium's own words when it cannot start its sandbox. The launch error is
+ * then reported with the setting that turns the sandbox off.
+ */
+const SANDBOX_FAILURE =
+  /no usable sandbox|setuid sandbox|zygote_host|namespace sandbox|--no-sandbox/i;
 
 export interface BrowserDeskOptions extends LaunchOptions {
   /** Persistent profile folder (cookies, storage). Created with mode 0700. */
@@ -139,6 +168,11 @@ export interface BrowserDeskOptions extends LaunchOptions {
   launch?: Launcher;
   /** Proxy sign-in, read fresh at each launch. Used only with `proxy`. */
   readProxyCredentials?: ProxyCredentialSource;
+  /**
+   * The indicator's Stop button: press the desk kill switch. Resolves true
+   * when it was pressed. Without it, Stop closes the browser.
+   */
+  onStop?: () => Promise<boolean> | boolean;
 }
 
 interface DeskPage {
@@ -187,17 +221,54 @@ export class BrowserDeskBackend implements DeskBackend {
   private readonly reopen = new Map<string, string>();
   /** Bumped per launch and per replacement, so a stale close event is ignored. */
   private generation = 0;
+  private readonly indicator: BrowserIndicator;
 
-  constructor(private readonly options: BrowserDeskOptions) {}
+  constructor(private readonly options: BrowserDeskOptions) {
+    this.indicator = new BrowserIndicator({
+      onStop: () => this.pressStop(),
+    });
+  }
+
+  /**
+   * Desk safety hook (`vibe-plugin-desk`): show the "Steward in control"
+   * indicator in every desk page, or hide it with null. Never throws.
+   */
+  showIndicator(state: DeskIndicatorState | null): void {
+    this.indicator.set(state);
+    for (const desk of this.desks.values()) {
+      void this.indicator.refresh(desk.page);
+    }
+  }
+
+  /** What the indicator shows now, or null. */
+  get indicatorText(): string | null {
+    return this.indicator.current?.title ?? null;
+  }
 
   async act(
     action: DeskAction,
     context: { deskId: string; signal: AbortSignal },
   ): Promise<DeskBackendResult> {
     if (this.closed) return fail("DESK_OFFLINE", "the browser desk is stopped");
+    let stopOnAbort: (() => void) | null = null;
     try {
       await this.renewProxyCredentials();
       const desk = await this.deskPage(context.deskId);
+      // Already stopped (the kill switch pressed while the browser started).
+      if (context.signal.aborted)
+        return fail("TIMEOUT", "the action was stopped before it ran");
+      // The kill switch (or the caller giving up) aborts the signal: stop the
+      // page loading at once, so a navigation in flight does not complete.
+      const page = desk.page;
+      stopOnAbort = () => {
+        void this.stopLoading(page);
+      };
+      context.signal.addEventListener("abort", stopOnAbort, { once: true });
+      if (this.indicator.active) await this.indicator.refresh(page);
+      // The refresh awaits the page: the kill switch may have been pressed
+      // meanwhile. Check again so no input starts after Stop.
+      if (context.signal.aborted)
+        return fail("TIMEOUT", "the action was stopped before it ran");
       return await this.run(desk, action, context.deskId);
     } catch (err) {
       if (err instanceof ActionError) return fail(err.code, err.message);
@@ -206,6 +277,51 @@ export class BrowserDeskBackend implements DeskBackend {
       if (action.type === "secret_fill")
         return fail("DESK_OFFLINE", "secret fill failed");
       return fail("DESK_OFFLINE", shortMessage(err));
+    } finally {
+      if (stopOnAbort) context.signal.removeEventListener("abort", stopOnAbort);
+    }
+  }
+
+  /**
+   * Stop the page loading, like the browser's Stop button. Uses the DevTools
+   * protocol, which works while a navigation is pending; falls back to
+   * `window.stop()`. Never throws.
+   */
+  private async stopLoading(page: Page): Promise<void> {
+    if (page.isClosed()) return;
+    try {
+      const session = await page.context().newCDPSession(page);
+      try {
+        await session.send("Page.stopLoading");
+      } finally {
+        await session.detach().catch(() => undefined);
+      }
+    } catch {
+      await page.evaluate(() => window.stop()).catch(() => undefined);
+    }
+  }
+
+  /** The indicator's Stop button. */
+  private async pressStop(): Promise<boolean> {
+    for (const desk of this.desks.values()) void this.stopLoading(desk.page);
+    if (this.options.onStop) return this.options.onStop();
+    // No desk meta to tell: stop everything here. The next action relaunches.
+    await this.closeBrowser();
+    return true;
+  }
+
+  private async closeBrowser(): Promise<void> {
+    const pending = this.contextPromise;
+    this.generation++;
+    this.contextPromise = null;
+    this.credentialVersion = null;
+    this.desks.clear();
+    this.indicator.detach();
+    if (!pending) return;
+    try {
+      await (await pending).close();
+    } catch {
+      /* already gone */
     }
   }
 
@@ -215,6 +331,7 @@ export class BrowserDeskBackend implements DeskBackend {
     const pending = this.contextPromise;
     this.contextPromise = null;
     this.desks.clear();
+    this.indicator.detach();
     if (!pending) return;
     try {
       const context = await pending;
@@ -266,29 +383,32 @@ export class BrowserDeskBackend implements DeskBackend {
       const url = desk.page.isClosed() ? "" : desk.page.url();
       if (/^https?:/i.test(url)) this.reopen.set(deskId, url);
     }
-    const pending = this.contextPromise;
-    this.generation++;
-    this.contextPromise = null;
-    this.credentialVersion = null;
-    this.desks.clear();
-    try {
-      await (await pending).close();
-    } catch {
-      /* already gone */
-    }
+    await this.closeBrowser();
   }
 
   private async launchContext(): Promise<BrowserContext> {
     await mkdir(this.options.profileFolder, { recursive: true, mode: 0o700 });
     const launch = this.options.launch ?? defaultLauncher;
     const credentials = await this.proxyCredentials();
-    const context = await launch(this.options.profileFolder, {
-      headless: this.options.headless,
-      executablePath: this.options.executablePath,
-      channel: this.options.channel,
-      proxy: this.options.proxy,
-      ...(credentials ? { proxyCredentials: credentials.credentials } : {}),
-    });
+    let context: BrowserContext;
+    try {
+      context = await launch(this.options.profileFolder, {
+        headless: this.options.headless,
+        executablePath: this.options.executablePath,
+        channel: this.options.channel,
+        proxy: this.options.proxy,
+        sandbox: this.options.sandbox,
+        ...(credentials ? { proxyCredentials: credentials.credentials } : {}),
+      });
+    } catch (err) {
+      if (this.options.sandbox !== false && SANDBOX_FAILURE.test(String(err))) {
+        throw new ActionError(
+          "DESK_OFFLINE",
+          "Chromium could not start its sandbox on this machine; set desk-browser.sandbox to off only where the platform cannot run it",
+        );
+      }
+      throw err;
+    }
     this.credentialVersion = credentials?.version ?? "";
     context.setDefaultTimeout(BROWSER_LIMITS.actionTimeoutMs);
     context.setDefaultNavigationTimeout(BROWSER_LIMITS.navigationTimeoutMs);
@@ -300,6 +420,7 @@ export class BrowserDeskBackend implements DeskBackend {
       if (reason) await route.abort("blockedbyclient");
       else await route.continue();
     });
+    await this.indicator.attach(context);
     // A crashed or closed browser is relaunched on the next action.
     const generation = ++this.generation;
     context.on("close", () => {
@@ -308,6 +429,7 @@ export class BrowserDeskBackend implements DeskBackend {
       this.contextPromise = null;
       this.credentialVersion = null;
       this.desks.clear();
+      this.indicator.detach();
     });
     return context;
   }
@@ -324,6 +446,7 @@ export class BrowserDeskBackend implements DeskBackend {
     page.on("close", () => {
       if (this.desks.get(deskId)?.page === page) this.desks.delete(deskId);
     });
+    await this.indicator.adopt(page);
     const url = this.reopen.get(deskId);
     this.reopen.delete(deskId);
     if (url) await this.reopenPage(page, url);

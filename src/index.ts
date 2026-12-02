@@ -13,7 +13,7 @@
  * (mode 0700); on a cloud desk that folder is part of the home snapshot
  * taken at hibernation, so sign-ins survive a restore.
  *
- * Configuration (`vibe config set <key> <value>`):
+ * Configuration (`vibe config --set <key>=<value>`):
  *   desk-browser.executable-path  Chromium or Chrome binary (default: Playwright's)
  *   desk-browser.channel          "chrome", "msedge", ... instead of a path
  *   desk-browser.headless         "on" or "off" (default: off when a display exists)
@@ -25,6 +25,13 @@
  *                                 start and checked before each action; when the
  *                                 file changes the browser restarts with it.
  *   desk-browser.allowed-hosts    comma-separated host allow-list, `*.` for subdomains
+ *   desk-browser.sandbox          "on" (default) or "off". Chromium's sandbox; turn it
+ *                                 off only where the platform cannot run it (some
+ *                                 containers). Any other value keeps it on.
+ *
+ * While a Steward is in control, the browser shows a "Steward in control"
+ * bar with a Stop button. Stop presses the desk kill switch through the
+ * `desk`/`kill` service of `vibe-plugin-desk` (BOFF-16567, BOFF-17996).
  *
  * `secret_fill` needs a secret store that registers a `DeskSecretResolver`
  * under the `desk-secret` provider type. Without one, `secret_fill` is
@@ -69,7 +76,18 @@ export const DESK_BROWSER_CONFIG = {
   proxyUsername: "desk-browser.proxy-username",
   proxyPasswordFile: "desk-browser.proxy-password-file",
   allowedHosts: "desk-browser.allowed-hosts",
+  sandbox: "desk-browser.sandbox",
 } as const;
+
+/** The `desk`/`kill` service `vibe-plugin-desk` registers for providers. */
+interface DeskKillService {
+  kill(source: string): void;
+}
+
+/** Only an explicit "off" turns the sandbox off. */
+export function parseSandbox(value: string | undefined): boolean {
+  return value?.toLowerCase() !== "off";
+}
 
 function getPluginVersion(): string {
   try {
@@ -187,6 +205,12 @@ export function createDeskBrowserPlugin(
             `${DESK_BROWSER_CONFIG.proxyUsername} is set without ${DESK_BROWSER_CONFIG.proxy}; ignored`,
           );
         }
+        const sandbox = parseSandbox(await read(DESK_BROWSER_CONFIG.sandbox));
+        if (!sandbox) {
+          log.warn(
+            `${DESK_BROWSER_CONFIG.sandbox} is off: Chromium runs without its sandbox`,
+          );
+        }
         backend = new BrowserDeskBackend({
           profileFolder: joinPath(ctx.dataDir, "desk-browser-profile"),
           headless: headlessSetting
@@ -206,6 +230,22 @@ export function createDeskBrowserPlugin(
             ),
           launch: options.launch,
           readProxyCredentials,
+          sandbox,
+          onStop: () => {
+            const kill = host.serviceRegistry?.getService?.<DeskKillService>(
+              "desk",
+              "kill",
+            );
+            if (typeof kill?.kill !== "function") {
+              log.warn(
+                "Stop was pressed in the browser, but the desk kill switch is not available",
+              );
+              return false;
+            }
+            kill.kill(PLUGIN_NAME);
+            log.warn("Stop was pressed in the browser: kill switch engaged");
+            return true;
+          },
         });
         host.serviceRegistry?.registerProvider?.(
           DESK_PROVIDER_TYPE,

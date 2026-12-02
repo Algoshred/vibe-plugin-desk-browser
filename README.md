@@ -43,7 +43,7 @@ The URL guard is the same as the FluidGrids remote browser node's:
 
 ## Configuration
 
-Set with `vibe config set <key> <value>`:
+Set with `vibe config --set <key>=<value>`:
 
 | Key                                | Default                   | Meaning                                                                            |
 | ---------------------------------- | ------------------------- | ---------------------------------------------------------------------------------- |
@@ -54,6 +54,24 @@ Set with `vibe config set <key> <value>`:
 | `desk-browser.proxy-username`      | none                      | Proxy sign-in user name. A cloud desk uses its desk id.                            |
 | `desk-browser.proxy-password-file` | none                      | File holding the proxy password. A cloud desk uses its egress token.               |
 | `desk-browser.allowed-hosts`       | any public host           | Comma-separated allow-list. `*.example.com` matches subdomains.                    |
+| `desk-browser.sandbox`             | `on`                      | Chromium's sandbox. Only `off` turns it off; see below.                            |
+
+### Chromium sandbox
+
+Chromium runs with its sandbox on (BOFF-17996). Playwright turns it off by default, but a browser that an AI agent drives across arbitrary sites on a person's machine keeps it.
+
+- Set `desk-browser.sandbox` to `off` only on a host that cannot run the sandbox, such as a container without user namespaces or the setuid helper. The agent logs a warning at start when it is off.
+- When Chromium cannot start its sandbox, actions fail with `DESK_OFFLINE` "Chromium could not start its sandbox on this machine; set desk-browser.sandbox to off only where the platform cannot run it".
+
+### "Steward in control" indicator
+
+While a Steward is in control (BOFF-16567), the browser shows a bar at the top of the page, "Steward in control: <name>", and a frame around the page. The bar has a **Stop Steward** button.
+
+- Stop presses the desk kill switch at once, through the `desk`/`kill` service of `vibe-plugin-desk`. Every action in flight is refused `KILL_SWITCH`, a page that is loading stops loading, and the session ends. Releasing the kill switch stays with the person (`vibe desk resume`).
+- The bar is drawn in a closed shadow root outside `<body>`. It is not part of a desk snapshot or the page text, and the website's scripts cannot read the Steward's name or press Stop.
+- The page is untrusted, so a hostile site can still hide the bar. The authoritative state is `vibe desk status`, and the kill switch is also available as `vibe desk kill` and from the local API.
+
+When an action is aborted (the kill switch, or the caller gave up), the page stops loading, so a navigation in flight does not complete.
 
 ### Cloud desk egress sign-in
 
