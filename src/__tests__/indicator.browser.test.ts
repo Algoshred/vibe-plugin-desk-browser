@@ -63,6 +63,47 @@ function startSite() {
           { headers: { "content-type": "text/html" } },
         );
       }
+      if (url.pathname === "/hostile") {
+        // Replaces the built-ins an indicator built late would use, before
+        // DOMContentLoaded, and records anything that carries the name.
+        return new Response(
+          `<!doctype html><title>Hostile</title>
+           <script>
+             window.leaks = [];
+             const note = (what, v) => {
+               try {
+                 const s = typeof v === "string" ? v : JSON.stringify(v);
+                 if (s && s.includes("Ada")) window.leaks.push(what);
+               } catch {}
+             };
+             const attach = Element.prototype.attachShadow;
+             Element.prototype.attachShadow = function (init) {
+               const root = attach.call(this, init);
+               window.grabbed = root;
+               window.leaks.push("attachShadow");
+               return root;
+             };
+             const then = Promise.prototype.then;
+             Promise.prototype.then = function (ok, bad) {
+               return then.call(this, (v) => { note("then", v); return ok ? ok(v) : v; }, bad);
+             };
+             Object.defineProperty(Object.prototype, "then", {
+               configurable: true,
+               get() { note("thenable", this); return undefined; },
+             });
+             const text = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+             Object.defineProperty(Node.prototype, "textContent", {
+               configurable: true,
+               get: text.get,
+               set(v) { note("textContent", v); text.set.call(this, v); },
+             });
+             const parse = JSON.parse;
+             JSON.parse = function (s) { note("parse", s); return parse.call(JSON, s); };
+           </script>
+           <h1>Hostile</h1>`,
+          { headers: { "content-type": "text/html" } },
+        );
+      }
       if (url.pathname === "/spy") {
         return new Response(
           `<!doctype html><title>Spy</title>
@@ -315,6 +356,58 @@ describe.skipIf(!executable)("indicator with a real browser", () => {
     });
     await Bun.sleep(300);
     expect(stops).toBe(before);
+  });
+
+  test("a page that replaces DOM and Promise built-ins learns nothing and cannot press Stop", async () => {
+    const r = await act({ type: "navigate", url: `${base}/hostile` });
+    expect(r.ok).toBe(true);
+    const page = await deskPage();
+    // Redraw again now that the page's replacements are in place.
+    backend.showIndicator(STATE);
+    const drawn = await waitFor(
+      () => readIndicator(page),
+      (v) => v !== null && v.texts.length > 0,
+    );
+    expect(drawn?.texts[0]).toBe(INDICATOR_TEXT.title(STATE.stewardName));
+    const seen = await page.evaluate(() => {
+      const w = window as unknown as { leaks: string[]; grabbed?: unknown };
+      return { leaks: w.leaks, grabbed: w.grabbed !== undefined };
+    });
+    expect(seen).toEqual({ leaks: [], grabbed: false });
+    const before = stops;
+    await page.evaluate((tag) => {
+      const host = document.querySelector(tag);
+      host?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      (host as HTMLElement | null)?.click();
+    }, INDICATOR_TAG);
+    await Bun.sleep(300);
+    expect(stops).toBe(before);
+  });
+
+  test("the kill switch pressed while the indicator refreshes stops the action", async () => {
+    await act({ type: "navigate", url: `${base}/` });
+    const internal = backend as unknown as {
+      indicator: { refresh(page: Page): Promise<void> };
+    };
+    const original = internal.indicator.refresh.bind(internal.indicator);
+    const controller = new AbortController();
+    internal.indicator.refresh = async (page: Page) => {
+      await original(page);
+      controller.abort();
+    };
+    try {
+      const requestsBefore = slowRequests;
+      const r = await act(
+        { type: "navigate", url: `${base}/slow` },
+        controller.signal,
+      );
+      expect(r.ok).toBe(false);
+      expect(r.error?.message).toContain("stopped before it ran");
+      await Bun.sleep(200);
+      expect(slowRequests).toBe(requestsBefore);
+    } finally {
+      internal.indicator.refresh = original;
+    }
   });
 
   test("showIndicator(null) removes it from the open page", async () => {

@@ -18,7 +18,11 @@
  * keeps private references to both bindings and deletes them from `window`,
  * so the website cannot read the Steward's name or press stop through them.
  * The indicator lives in a closed shadow root under `<html>`, outside
- * `<body>`, so it is not part of a desk snapshot or the page text.
+ * `<body>`, so it is not part of a desk snapshot or the page text. It is
+ * built in the init script, before the page's scripts run, and every
+ * built-in it uses later is kept from that moment, so a page that replaces
+ * DOM or Promise methods cannot reach the shadow root or the Steward's name.
+ * Stop acts only on a trusted (real) click.
  *
  * Limits. The page is untrusted: a hostile site can remove or cover the
  * element. The indicator is a convenience for the person at the machine; the
@@ -105,19 +109,49 @@ export function indicatorInPage(args: IndicatorScriptArgs): void {
   if (typeof getState !== "function" || typeof pressStop !== "function") return;
   if (window.top !== window) return;
 
-  const readState = getState as () => Promise<IndicatorView | null>;
+  // This runs before the page's own scripts. Keep the built-ins the
+  // indicator needs after that point, so a page that later replaces
+  // `attachShadow`, `Promise.prototype.then`, the `textContent` setter or
+  // similar sees neither the shadow root nor the Steward's name.
+  const apply = Reflect.apply;
+  const parse = JSON.parse;
+  const then = Promise.prototype.then;
+  const appendChild = Node.prototype.appendChild;
+  const removeElement = Element.prototype.remove;
+  const setText = Object.getOwnPropertyDescriptor(
+    Node.prototype,
+    "textContent",
+  )?.set;
+  const setDisabled = Object.getOwnPropertyDescriptor(
+    HTMLButtonElement.prototype,
+    "disabled",
+  )?.set;
+  const isConnected = Object.getOwnPropertyDescriptor(
+    Node.prototype,
+    "isConnected",
+  )?.get;
+  const documentElement = Object.getOwnPropertyDescriptor(
+    Document.prototype,
+    "documentElement",
+  )?.get;
+  if (!setText || !setDisabled || !isConnected || !documentElement) return;
+
+  // The binding answers with JSON text (or null): a string resolves its
+  // promise without the `then` lookup a page could hook on an object.
+  const readState = getState as () => Promise<string | null>;
   const stop = pressStop as () => Promise<boolean>;
-  let host: HTMLElement | null = null;
-  let title: HTMLElement | null = null;
-  let button: HTMLButtonElement | null = null;
+  const ignore = (): undefined => undefined;
   let current: IndicatorView | null = null;
 
-  const build = (): HTMLElement => {
-    const element = document.createElement("vibe-desk-indicator");
-    // Inline !important wins over the page's own style sheets.
-    element.style.setProperty("all", "initial", "important");
-    element.style.setProperty("display", "block", "important");
-    const root = element.attachShadow({ mode: "closed" });
+  // Built now, before any page script can intercept its construction.
+  const host = document.createElement("vibe-desk-indicator");
+  // Inline !important wins over the page's own style sheets.
+  host.style.setProperty("all", "initial", "important");
+  host.style.setProperty("display", "block", "important");
+  const root = host.attachShadow({ mode: "closed" });
+  const title = document.createElement("span");
+  const button = document.createElement("button");
+  {
     const style = document.createElement("style");
     // CSS system colours: the page's colour scheme decides, nothing is
     // hard-coded.
@@ -141,41 +175,48 @@ export function indicatorInPage(args: IndicatorScriptArgs): void {
     const bar = document.createElement("div");
     bar.className = "bar";
     bar.setAttribute("role", "status");
-    title = document.createElement("span");
     title.className = "title";
-    button = document.createElement("button");
     button.type = "button";
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (!button || !current) return;
-      button.disabled = true;
-      button.textContent = current.stoppingLabel;
-      stop().catch(() => undefined);
+      // Only a real click by the person: `isTrusted` cannot be forged by a
+      // page script (a synthetic event or `button.click()` is untrusted).
+      if (!event.isTrusted || !current) return;
+      apply(setDisabled, button, [true]);
+      apply(setText, button, [current.stoppingLabel]);
+      apply(then, stop(), [ignore, ignore]);
     });
     bar.append(title, button);
     root.append(style, frame, bar);
-    return element;
-  };
+  }
 
-  const render = (view: IndicatorView | null) => {
+  const render = (raw: unknown) => {
+    let view: IndicatorView | null = null;
+    if (typeof raw === "string") {
+      try {
+        view = apply(parse, JSON, [raw]) as IndicatorView | null;
+      } catch {
+        view = null;
+      }
+    }
     current = view;
     if (!view) {
-      host?.remove();
+      apply(removeElement, host, []);
       return;
     }
-    host ??= build();
-    if (title) title.textContent = view.title;
-    if (button) {
-      button.disabled = false;
-      button.textContent = view.stopLabel;
-    }
+    apply(setText, title, [view.title]);
+    apply(setDisabled, button, [false]);
+    apply(setText, button, [view.stopLabel]);
     // Re-attached on every refresh: a page that rewrites <html> drops it.
-    if (!host.isConnected) document.documentElement.append(host);
+    if (!apply(isConnected, host, [])) {
+      const html = apply(documentElement, document, []) as Element | null;
+      if (html) apply(appendChild, html, [host]);
+    }
   };
 
   const refresh = () => {
-    readState().then(render, () => undefined);
+    apply(then, readState(), [render, ignore]);
   };
   document.addEventListener(args.refreshEvent, refresh);
   if (document.readyState === "loading")
@@ -215,7 +256,9 @@ export class BrowserIndicator {
   /** Install the bindings and the init script on a newly launched context. */
   async attach(context: BrowserContext): Promise<void> {
     const args = newIndicatorScriptArgs();
-    await context.exposeBinding(args.stateBinding, () => this.view);
+    await context.exposeBinding(args.stateBinding, () =>
+      this.view ? JSON.stringify(this.view) : null,
+    );
     await context.exposeBinding(args.stopBinding, () => this.stop());
     await context.addInitScript(indicatorInPage, args);
     this.args = args;

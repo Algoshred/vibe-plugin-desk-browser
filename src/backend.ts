@@ -265,6 +265,10 @@ export class BrowserDeskBackend implements DeskBackend {
       };
       context.signal.addEventListener("abort", stopOnAbort, { once: true });
       if (this.indicator.active) await this.indicator.refresh(page);
+      // The refresh awaits the page: the kill switch may have been pressed
+      // meanwhile. Check again so no input starts after Stop.
+      if (context.signal.aborted)
+        return fail("TIMEOUT", "the action was stopped before it ran");
       return await this.run(desk, action, context.deskId);
     } catch (err) {
       if (err instanceof ActionError) return fail(err.code, err.message);
