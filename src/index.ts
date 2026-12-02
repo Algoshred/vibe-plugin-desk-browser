@@ -77,11 +77,34 @@ export const DESK_BROWSER_CONFIG = {
   proxyPasswordFile: "desk-browser.proxy-password-file",
   allowedHosts: "desk-browser.allowed-hosts",
   sandbox: "desk-browser.sandbox",
+  resolveHosts: "desk-browser.resolve-hosts",
 } as const;
 
 /** The `desk`/`kill` service `vibe-plugin-desk` registers for providers. */
 interface DeskKillService {
   kill(source: string): void;
+}
+
+/**
+ * Whether the URL guard resolves navigation hosts itself. Only an explicit
+ * "off" turns it off, and only together with a proxy: the setting is for a
+ * cloud desk, which has no DNS of its own and whose egress proxy refuses
+ * non-public addresses where it connects. Without a proxy nothing else would
+ * make that check, so "off" is ignored and reported through `warn`.
+ */
+export function parseResolveHosts(
+  value: string | undefined,
+  hasProxy: boolean,
+  warn?: (message: string) => void,
+): boolean {
+  if (value?.toLowerCase() !== "off") return true;
+  if (!hasProxy) {
+    warn?.(
+      `${DESK_BROWSER_CONFIG.resolveHosts} is off without ${DESK_BROWSER_CONFIG.proxy}; ignored, hosts are still resolved`,
+    );
+    return true;
+  }
+  return false;
 }
 
 /** Only an explicit "off" turns the sandbox off. */
@@ -205,6 +228,16 @@ export function createDeskBrowserPlugin(
             `${DESK_BROWSER_CONFIG.proxyUsername} is set without ${DESK_BROWSER_CONFIG.proxy}; ignored`,
           );
         }
+        const resolveHosts = parseResolveHosts(
+          await read(DESK_BROWSER_CONFIG.resolveHosts),
+          proxy !== undefined,
+          (message) => log.warn(message),
+        );
+        if (!resolveHosts) {
+          log.info(
+            `${DESK_BROWSER_CONFIG.resolveHosts} is off: navigation hosts are not resolved here; the egress proxy refuses non-public addresses`,
+          );
+        }
         const sandbox = parseSandbox(await read(DESK_BROWSER_CONFIG.sandbox));
         if (!sandbox) {
           log.warn(
@@ -223,6 +256,7 @@ export function createDeskBrowserPlugin(
             allowedHosts: parseAllowedHosts(
               await read(DESK_BROWSER_CONFIG.allowedHosts),
             ),
+            ...(resolveHosts ? {} : { resolveHosts: false }),
           },
           secrets: () =>
             host.serviceRegistry?.getProvider?.<DeskSecretResolver>(

@@ -63,6 +63,15 @@ export interface GuardOptions {
    * plugin never sets it from configuration.
    */
   allowPrivateNetwork?: boolean;
+  /**
+   * Resolve each navigation host and refuse it when any address is not public
+   * (the default). False only behind an egress proxy that makes that check
+   * itself on the address it connects to: a cloud desk has no DNS of its own
+   * (only its egress proxy resolves names), so a lookup here could only fail.
+   * Names and literal addresses that are private by their spelling, the scheme
+   * and the allow-list are still checked here.
+   */
+  resolveHosts?: boolean;
 }
 
 export class GuardError extends Error {
@@ -252,7 +261,8 @@ function parseWebUrl(raw: string): URL {
 
 /**
  * Check a navigation target. Resolves the host and refuses it when any
- * address is not public. Returns the parsed URL.
+ * address is not public (unless `resolveHosts` is false: see GuardOptions).
+ * Returns the parsed URL.
  */
 export async function checkNavigation(
   raw: string,
@@ -272,6 +282,7 @@ export async function checkNavigation(
       throw new GuardError(`${host} is not a public address`);
     return url;
   }
+  if (options.resolveHosts === false) return url;
   let addresses: string[];
   try {
     addresses = await (options.resolver ?? systemResolver)(host);

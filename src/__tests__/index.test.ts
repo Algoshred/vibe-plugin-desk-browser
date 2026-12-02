@@ -18,6 +18,7 @@ import createPlugin, {
   fileProxyCredentials,
   DESK_PROVIDER_TYPE,
   parseProxy,
+  parseResolveHosts,
   parseSandbox,
 } from "../index.js";
 import {
@@ -301,6 +302,27 @@ describe("proxy sign-in config (BOFF-16574)", () => {
     expect(b.version).not.toBe(a.version);
     writeFileSync(file, "  \n");
     await expect(source.read()).rejects.toThrow("empty");
+  });
+});
+
+describe("desk-browser.resolve-hosts (BOFF-16574)", () => {
+  test("only an explicit off behind a proxy stops the lookup", () => {
+    expect(parseResolveHosts(undefined, true)).toBe(true);
+    expect(parseResolveHosts("on", true)).toBe(true);
+    expect(parseResolveHosts("no", true)).toBe(true);
+    expect(parseResolveHosts("off", true)).toBe(false);
+    expect(parseResolveHosts("OFF", true)).toBe(false);
+  });
+
+  test("off without a proxy is ignored and reported", () => {
+    const messages: string[] = [];
+    expect(parseResolveHosts("off", false, (m) => messages.push(m))).toBe(true);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain("desk-browser.proxy");
+    expect(parseResolveHosts(undefined, false, (m) => messages.push(m))).toBe(
+      true,
+    );
+    expect(messages).toHaveLength(1);
   });
 });
 

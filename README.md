@@ -55,6 +55,14 @@ Set with `vibe config --set <key>=<value>`:
 | `desk-browser.proxy-password-file` | none                      | File holding the proxy password. A cloud desk uses its egress token.               |
 | `desk-browser.allowed-hosts`       | any public host           | Comma-separated allow-list. `*.example.com` matches subdomains.                    |
 | `desk-browser.sandbox`             | `on`                      | Chromium's sandbox. Only `off` turns it off; see below.                            |
+| `desk-browser.resolve-hosts`       | `on`                      | Resolve each navigation host here. Only `off`, and only with a proxy; see below.   |
+
+### Host resolution behind the egress proxy
+
+Before each navigation the URL guard resolves the host and refuses it when any address is not public. A cloud desk has no DNS of its own: only its egress proxy resolves names, and the proxy refuses non-public addresses on the connection it makes. On such a desk the lookup could only fail, so every named site was refused with "does not resolve" (BOFF-16574).
+
+- Set `desk-browser.resolve-hosts` to `off` on a desk whose every request goes through an egress proxy that checks addresses itself. The guard then skips the lookup and still refuses private names and literal addresses (`localhost`, `*.internal`, `10.0.0.1`, `169.254.169.254`, ...), other schemes and hosts outside the allow-list.
+- Without `desk-browser.proxy` the setting is ignored with a warning, because nothing else would check the address.
 
 ### Chromium sandbox
 
