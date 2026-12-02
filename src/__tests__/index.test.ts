@@ -18,8 +18,14 @@ import createPlugin, {
   fileProxyCredentials,
   DESK_PROVIDER_TYPE,
   parseProxy,
+  parseSandbox,
 } from "../index.js";
-import type { LaunchOptions } from "../backend.js";
+import {
+  BrowserDeskBackend,
+  type LaunchOptions,
+  persistentContextOptions,
+} from "../backend.js";
+import { indicatorView, INDICATOR_TEXT } from "../indicator.js";
 import { newRefAttribute, refSelector } from "../snapshot.js";
 
 const quietLogger = { info() {}, warn() {}, error() {}, debug() {} };
@@ -31,18 +37,34 @@ function profile(): ProfileContext {
   } as unknown as ProfileContext;
 }
 
-function host(config: Record<string, string> = {}) {
+function host(
+  config: Record<string, string> = {},
+  registered: Record<string, unknown> = {},
+) {
   const providers: Array<{ type: string; name: string; provider: unknown }> =
     [];
   const services: HostServices = {
     serviceRegistry: {
       registerProvider: (type, provider, name) =>
         void providers.push({ type, name, provider }),
+      getService: <T>(plugin: string, name: string) =>
+        registered[`${plugin}/${name}`] as T | undefined,
     },
     getConfig: async (key) => config[key],
   } as HostServices;
   return { services, providers };
 }
+
+const warnings: string[] = [];
+const recordingLogger = {
+  info() {},
+  // BoundLogger calls warn(source, message, meta).
+  warn(_source: string, message: string) {
+    warnings.push(message);
+  },
+  error() {},
+  debug() {},
+};
 
 /** A launcher that records its options and hands back a context that is already closed for business. */
 function recordingLauncher() {
@@ -54,6 +76,8 @@ function recordingLauncher() {
       setDefaultTimeout() {},
       setDefaultNavigationTimeout() {},
       async route() {},
+      async exposeBinding() {},
+      async addInitScript() {},
       on() {},
       pages: () => [],
       async newPage() {
@@ -114,6 +138,7 @@ describe("plugin", () => {
       proxy: "http://172.20.0.200:3128",
       channel: "chrome",
       executablePath: "/opt/chrome",
+      sandbox: true,
     });
 
     await plugin.onServerStop?.({ reason: "shutdown" });
@@ -276,5 +301,159 @@ describe("proxy sign-in config (BOFF-16574)", () => {
     expect(b.version).not.toBe(a.version);
     writeFileSync(file, "  \n");
     await expect(source.read()).rejects.toThrow("empty");
+  });
+});
+
+describe("Chromium sandbox (BOFF-17996)", () => {
+  test("parseSandbox turns it off only for an explicit off", () => {
+    expect(parseSandbox(undefined)).toBe(true);
+    expect(parseSandbox("on")).toBe(true);
+    expect(parseSandbox("OFF")).toBe(false);
+    expect(parseSandbox("off")).toBe(false);
+    expect(parseSandbox("no")).toBe(true);
+  });
+
+  test("the default launcher keeps the sandbox on unless told otherwise", () => {
+    expect(persistentContextOptions({ headless: true }).chromiumSandbox).toBe(
+      true,
+    );
+    expect(
+      persistentContextOptions({ headless: true, sandbox: true })
+        .chromiumSandbox,
+    ).toBe(true);
+    expect(
+      persistentContextOptions({ headless: true, sandbox: false })
+        .chromiumSandbox,
+    ).toBe(false);
+    const withProxy = persistentContextOptions({
+      headless: false,
+      proxy: "http://p:1",
+      proxyCredentials: { username: "u", password: "p" },
+      channel: "chrome",
+      executablePath: "/x",
+    });
+    expect(withProxy).toMatchObject({
+      headless: false,
+      channel: "chrome",
+      executablePath: "/x",
+      proxy: { server: "http://p:1", username: "u", password: "p" },
+      acceptDownloads: false,
+      serviceWorkers: "block",
+    });
+  });
+
+  test("desk-browser.sandbox off reaches the launcher and is logged", async () => {
+    warnings.length = 0;
+    const rec = recordingLauncher();
+    const plugin = createDeskBrowserPlugin({ launch: rec.launch })({
+      dataDir: mkdtempSync(join(tmpdir(), "desk-browser-idx-")),
+      logger: recordingLogger,
+    } as unknown as ProfileContext);
+    const h = host({ [DESK_BROWSER_CONFIG.sandbox]: "off" });
+    await plugin.onServerStart?.({}, h.services);
+    await (h.providers[0]?.provider as DeskBackend).act(
+      { type: "screenshot" },
+      { deskId: "d", signal: new AbortController().signal, paths: {} },
+    );
+    expect(rec.calls[0]?.options.sandbox).toBe(false);
+    expect(warnings.some((w) => w.includes("without its sandbox"))).toBe(true);
+    await plugin.onServerStop?.();
+  });
+
+  test("a sandbox launch failure names the setting; with the sandbox off the error is kept", async () => {
+    const failing = async () => {
+      throw new Error(
+        "Failed to launch\n[FATAL:zygote_host_impl_linux.cc] No usable sandbox!",
+      );
+    };
+    const signal = new AbortController().signal;
+    const on = new BrowserDeskBackend({
+      profileFolder: join(mkdtempSync(join(tmpdir(), "dbs-")), "p"),
+      headless: true,
+      launch: failing,
+    });
+    const r = await on.act({ type: "snapshot" }, { deskId: "d", signal });
+    expect(r.error?.code).toBe("DESK_OFFLINE");
+    expect(r.error?.message).toContain("desk-browser.sandbox");
+    const off = new BrowserDeskBackend({
+      profileFolder: join(mkdtempSync(join(tmpdir(), "dbs-")), "p"),
+      headless: true,
+      sandbox: false,
+      launch: failing,
+    });
+    const r2 = await off.act({ type: "snapshot" }, { deskId: "d", signal });
+    expect(r2.error?.message).toBe("Failed to launch");
+  });
+});
+
+describe("indicator Stop wiring (BOFF-16567, BOFF-17996)", () => {
+  type StopHook = { options: { onStop?: () => Promise<boolean> | boolean } };
+
+  test("Stop presses the desk kill switch through the desk/kill service", async () => {
+    warnings.length = 0;
+    const sources: string[] = [];
+    const plugin = createDeskBrowserPlugin({
+      launch: recordingLauncher().launch,
+    })({
+      dataDir: mkdtempSync(join(tmpdir(), "desk-browser-idx-")),
+      logger: recordingLogger,
+    } as unknown as ProfileContext);
+    const h = host(
+      {},
+      { "desk/kill": { kill: (source: string) => sources.push(source) } },
+    );
+    await plugin.onServerStart?.({}, h.services);
+    const backend = h.providers[0]?.provider as unknown as StopHook;
+    expect(await backend.options.onStop?.()).toBe(true);
+    expect(sources).toEqual(["desk-browser"]);
+    expect(warnings.some((w) => w.includes("kill switch engaged"))).toBe(true);
+    await plugin.onServerStop?.();
+  });
+
+  test("without the desk meta, Stop says so and reports not pressed", async () => {
+    warnings.length = 0;
+    const plugin = createDeskBrowserPlugin({
+      launch: recordingLauncher().launch,
+    })({
+      dataDir: mkdtempSync(join(tmpdir(), "desk-browser-idx-")),
+      logger: recordingLogger,
+    } as unknown as ProfileContext);
+    const h = host();
+    await plugin.onServerStart?.({}, h.services);
+    const backend = h.providers[0]?.provider as unknown as StopHook;
+    expect(await backend.options.onStop?.()).toBe(false);
+    expect(warnings.some((w) => w.includes("not available"))).toBe(true);
+    await plugin.onServerStop?.();
+  });
+
+  test("indicatorView names the Steward and cuts long names", () => {
+    expect(indicatorView(null)).toBeNull();
+    expect(
+      indicatorView({ stewardId: "s1", stewardName: " Ada ", since: "" })
+        ?.title,
+    ).toBe(INDICATOR_TEXT.title("Ada"));
+    expect(
+      indicatorView({ stewardId: "s1", stewardName: "  ", since: "" })?.title,
+    ).toBe(INDICATOR_TEXT.title("s1"));
+    const long = indicatorView({
+      stewardId: "s1",
+      stewardName: "x".repeat(200),
+      since: "",
+    });
+    expect(long?.title.length).toBe(
+      INDICATOR_TEXT.title("").length + INDICATOR_TEXT.maxName,
+    );
+    expect(long?.title.endsWith("…")).toBe(true);
+  });
+
+  test("showIndicator before the browser starts is kept for the first page", () => {
+    const backend = new BrowserDeskBackend({
+      profileFolder: join(mkdtempSync(join(tmpdir(), "dbs-")), "p"),
+      headless: true,
+    });
+    backend.showIndicator({ stewardId: "s", stewardName: "Ada", since: "" });
+    expect(backend.indicatorText).toBe(INDICATOR_TEXT.title("Ada"));
+    backend.showIndicator(null);
+    expect(backend.indicatorText).toBeNull();
   });
 });
