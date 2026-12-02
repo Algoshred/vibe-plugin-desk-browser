@@ -157,6 +157,44 @@ describe("checkNavigation", () => {
     ).rejects.toBeInstanceOf(GuardError);
   });
 
+  test("resolveHosts false: no lookup, but names, literals, scheme and allow-list are still checked", async () => {
+    let lookups = 0;
+    const counting = async () => {
+      lookups++;
+      return ["10.0.0.1"];
+    };
+    const options = { resolveHosts: false, resolver: counting };
+    await expect(
+      checkNavigation("https://example.com/", options),
+    ).resolves.toBeInstanceOf(URL);
+    expect(lookups).toBe(0);
+    for (const blocked of [
+      "http://169.254.169.254/latest/meta-data/",
+      "http://10.0.0.1/",
+      "http://[::1]/",
+      "http://localhost/",
+      "http://metadata.google.internal/",
+      "http://intranet/",
+      "file:///etc/passwd",
+    ]) {
+      await expect(checkNavigation(blocked, options)).rejects.toBeInstanceOf(
+        GuardError,
+      );
+    }
+    await expect(
+      checkNavigation("https://www.wikipedia.org/", {
+        ...options,
+        allowedHosts: ["example.com"],
+      }),
+    ).rejects.toThrow("not on this desk's allow-list");
+    expect(lookups).toBe(0);
+    // The default still resolves, and refuses a private answer.
+    await expect(
+      checkNavigation("https://example.com/", { resolver: counting }),
+    ).rejects.toThrow("resolves to a non-public address");
+    expect(lookups).toBe(1);
+  });
+
   test("the system resolver resolves localhost to loopback", async () => {
     const addresses = await systemResolver("localhost");
     expect(addresses.length).toBeGreaterThan(0);
