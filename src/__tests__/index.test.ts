@@ -12,6 +12,7 @@ import type { BrowserContext } from "playwright-core";
 
 import createPlugin, {
   BROWSER_ACTIONS,
+  BROWSER_V3_ACTIONS,
   createDeskBrowserPlugin,
   defaultHeadless,
   DESK_BROWSER_CONFIG,
@@ -121,7 +122,10 @@ describe("plugin", () => {
     expect(reg?.name).toBe("desk-browser");
     const backend = reg?.provider as DeskBackend;
     expect(backend.kind).toBe("browser");
-    expect([...backend.actions]).toEqual([...BROWSER_ACTIONS]);
+    expect([...backend.actions]).toEqual([
+      ...BROWSER_ACTIONS,
+      ...BROWSER_V3_ACTIONS,
+    ]);
 
     // The browser starts lazily: nothing launched yet.
     expect(rec.calls).toHaveLength(0);

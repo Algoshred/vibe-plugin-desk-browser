@@ -5,7 +5,7 @@
     "": {
       "name": "@vibecontrols/vibe-plugin-desk-browser",
       "dependencies": {
-        "@vibecontrols/plugin-sdk": "2026.1125.1",
+        "@vibecontrols/plugin-sdk": "2026.1203.4",
         "playwright-core": "1.65.1",
       },
       "devDependencies": {
@@ -226,7 +226,7 @@
 
     "@typescript-eslint/visitor-keys": ["@typescript-eslint/visitor-keys@8.72.1", "", { "dependencies": { "@typescript-eslint/types": "8.72.1", "eslint-visitor-keys": "^5.0.0" } }, "sha512-SB8xqipSzZHUePCCLNeYxqnxq83X61/qzNhjQGbTfjxGZIeOEP7tBgWYX05Tcd6CgE02WdTJnh5b8kMZJ/+bnQ=="],
 
-    "@vibecontrols/plugin-sdk": ["@vibecontrols/plugin-sdk@2026.1125.1", "", { "peerDependencies": { "commander": ">=14.0.0", "elysia": ">=1.3.0" }, "optionalPeers": ["commander", "elysia"] }, "sha512-eTb6+TV2Klv06FWLDh9Z2hgULqFB9y7OnhR5sUKJhH8XJqSlvmF6vjJh/xnXnpfXbrPqKSNlklmdW+dh5LxT4Q=="],
+    "@vibecontrols/plugin-sdk": ["@vibecontrols/plugin-sdk@2026.1203.4", "", { "peerDependencies": { "commander": ">=14.0.0", "elysia": ">=1.3.0" }, "optionalPeers": ["commander", "elysia"] }, "sha512-RfNOg6dLQbLXJ9yuNUhsv+0BNyCNPXs3OD4WDNXH3xAG0n49ZFRKiZSM+7BSVj1Sn/bfXFcqmH7fb8ZAJguZVg=="],
 
     "acorn": ["acorn@8.19.0", "", { "bin": { "acorn": "bin/acorn" } }, "sha512-oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw=="],
 
