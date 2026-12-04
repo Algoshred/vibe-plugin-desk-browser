@@ -30,7 +30,7 @@
     "audit": "bun audit --audit-level=high"
   },
   "dependencies": {
-    "@vibecontrols/plugin-sdk": "2026.1125.1",
+    "@vibecontrols/plugin-sdk": "2026.1203.4",
     "playwright-core": "1.65.1"
   },
   "devDependencies": {

@@ -17,7 +17,19 @@
  * - the "Steward in control" indicator inside the browser, with a Stop
  *   button that presses the desk kill switch (`indicator.ts`);
  * - when an action is aborted (the kill switch, or the caller gave up), the
- *   page stops loading, so a navigation in flight does not finish.
+ *   page stops loading, so a navigation in flight does not finish;
+ * - desk contract v3 (P2-05b): `selector` targets with `platform: "css"`
+ *   (`selector.ts`), `find`, `get`, the pattern actions `invoke`,
+ *   `set_value`, `toggle`, `select` and `expand`, `highlight`, `snapshot`
+ *   options (the `desk-tree-v1` format) and `capabilities()`. The window
+ *   actions (`list_windows`, `open_app`, `close_app`, `window_state`) are not
+ *   implemented: a browser desk has no applications.
+ *
+ * The version 2 actions keep their results and messages byte for byte when
+ * they get a version 2 target (`ref`, `point`, `window`): the desk meta of
+ * today wraps this backend in a guard that passes results through unchanged.
+ * Only a v3 action or a v3 target can answer `error.detail` or a v3 code,
+ * and neither can reach this backend through a version 2 meta.
  *
  * Chromium runs with its sandbox on. `sandbox: false` turns it off, for a
  * host that cannot run it (some containers); the plugin reads that from the
@@ -35,16 +47,38 @@ import type {
   DeskBackend,
   DeskBackendResult,
   DeskErrorCode,
+  DeskMatch,
+  DeskProviderCapabilities,
+  DeskSelectorTarget,
+  DeskSnapshotOptions,
   DeskTarget,
+  DeskTargetKind,
+  DeskTreeSnapshot,
+  DeskWindow,
 } from "@vibecontrols/plugin-sdk/desk";
 import {
   chromium,
   type BrowserContext,
   type Locator,
   type Page,
+  type Request,
 } from "playwright-core";
 
 import { BrowserIndicator, type DeskIndicatorState } from "./indicator.js";
+import {
+  deskPageV3,
+  type ElementState,
+  HIGHLIGHT_TAG,
+  type PageV3Args,
+  type PageV3Result,
+} from "./page-v3.js";
+import {
+  cssString,
+  SelectorError,
+  selectorLocator,
+  selectorScopeProblem,
+  titleMatches,
+} from "./selector.js";
 import {
   collectInPage,
   newRefAttribute,
@@ -84,11 +118,53 @@ export const BROWSER_ACTIONS = [
   "navigate",
 ] as const satisfies readonly DeskActionType[];
 
+/** The desk contract v3 actions a browser desk adds (P2-05b). */
+export const BROWSER_V3_ACTIONS = [
+  "find",
+  "get",
+  "invoke",
+  "set_value",
+  "toggle",
+  "select",
+  "expand",
+  "highlight",
+] as const satisfies readonly DeskActionType[];
+
+/**
+ * Target kinds a browser desk takes. `window` stays listed so that a version
+ * 2 caller who sends one keeps today's answer (`TARGET_NOT_FOUND`, "a
+ * browser desk has no windows") instead of a routing refusal.
+ */
+export const BROWSER_TARGET_KINDS = [
+  "ref",
+  "point",
+  "window",
+  "selector",
+] as const satisfies readonly DeskTargetKind[];
+
 export const BROWSER_LIMITS = {
   viewport: { width: 1280, height: 800 },
   navigationTimeoutMs: 30_000,
   actionTimeoutMs: 10_000,
+  /**
+   * BOFF-17531: right after a cold start Chromium can answer the first
+   * screenshot with "Unable to capture screenshot". It is retried this many
+   * times, waiting `screenshotBackoffMs` times the attempt number between
+   * tries.
+   */
+  screenshotRetries: 3,
+  screenshotBackoffMs: 250,
+  /**
+   * Without the Navigation API (older browsers), how long a pattern action
+   * waits for a navigation it may have started.
+   */
+  activationNavigationWaitMs: 250,
+  /** Candidates listed when a target matches more than one element. */
+  maxCandidates: 5,
 } as const;
+
+/** Chromium's answer when a fresh page cannot be captured yet (BOFF-17531). */
+const SCREENSHOT_NOT_READY = /Unable to capture screenshot/i;
 
 export interface LaunchOptions {
   headless: boolean;
@@ -178,25 +254,64 @@ export interface BrowserDeskOptions extends LaunchOptions {
 interface DeskPage {
   page: Page;
   refAttr: string | null;
+  /** The number of the next ref under `refAttr`. */
+  nextRef: number;
 }
 
 type Resolved =
   | { kind: "locator"; locator: Locator }
   | { kind: "point"; x: number; y: number };
 
-const fail = (code: DeskErrorCode, message: string): DeskBackendResult => ({
+const fail = (
+  code: DeskErrorCode,
+  message: string,
+  detail?: Record<string, unknown>,
+): DeskBackendResult => ({
   ok: false,
-  error: { code, message },
+  error: detail ? { code, message, detail } : { code, message },
 });
 
 class ActionError extends Error {
   constructor(
     readonly code: DeskErrorCode,
     message: string,
+    readonly detail?: Record<string, unknown>,
   ) {
     super(message);
   }
 }
+
+/** True for a `snapshot` that asks for the v3 tree (any option given). */
+function hasSnapshotOptions(action: DeskSnapshotOptions): boolean {
+  return (
+    action.scope !== undefined ||
+    action.depth !== undefined ||
+    action.attributes !== undefined ||
+    action.maxNodes !== undefined
+  );
+}
+
+const V3_ACTION_SET: ReadonlySet<DeskActionType> = new Set(BROWSER_V3_ACTIONS);
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Contract defaults and limits (sections 5 and 13). The SDK validators
+ * enforce the limits on the wire; they are applied here again so that a
+ * caller that skips validation still gets bounded work.
+ */
+const DEFAULT_FIND_MAX = 10;
+const MAX_FIND = 50;
+const DEFAULT_TREE_NODES = 2_000;
+const MAX_TREE_NODES = 5_000;
+const MAX_TREE_DEPTH = 64;
+const DEFAULT_HIGHLIGHT_MS = 1_000;
+const MAX_HIGHLIGHT_MS = 3_000;
+
+const clamp = (value: number, low: number, high: number) =>
+  Number.isFinite(value)
+    ? Math.min(Math.max(Math.trunc(value), low), high)
+    : low;
 
 /** First line of a Playwright error, without its call log. */
 function shortMessage(err: unknown): string {
@@ -210,7 +325,10 @@ function isTimeout(err: unknown): boolean {
 
 export class BrowserDeskBackend implements DeskBackend {
   readonly kind = "browser";
-  readonly actions: readonly DeskActionType[] = BROWSER_ACTIONS;
+  readonly actions: readonly DeskActionType[] = [
+    ...BROWSER_ACTIONS,
+    ...BROWSER_V3_ACTIONS,
+  ];
 
   private contextPromise: Promise<BrowserContext> | null = null;
   private readonly desks = new Map<string, DeskPage>();
@@ -238,6 +356,15 @@ export class BrowserDeskBackend implements DeskBackend {
     for (const desk of this.desks.values()) {
       void this.indicator.refresh(desk.page);
     }
+  }
+
+  /** Desk contract v3 section 6: what this provider implements. */
+  capabilities(): DeskProviderCapabilities {
+    return {
+      actions: [...this.actions],
+      targetKinds: [...BROWSER_TARGET_KINDS],
+      selectorPlatforms: ["css"],
+    };
   }
 
   /** What the indicator shows now, or null. */
@@ -269,9 +396,10 @@ export class BrowserDeskBackend implements DeskBackend {
       // meanwhile. Check again so no input starts after Stop.
       if (context.signal.aborted)
         return fail("TIMEOUT", "the action was stopped before it ran");
-      return await this.run(desk, action, context.deskId);
+      return await this.run(desk, action, context.deskId, context.signal);
     } catch (err) {
-      if (err instanceof ActionError) return fail(err.code, err.message);
+      if (err instanceof ActionError)
+        return fail(err.code, err.message, err.detail);
       if (isTimeout(err)) return fail("TIMEOUT", shortMessage(err));
       // Never echo a secret_fill error: Playwright messages can include input.
       if (action.type === "secret_fill")
@@ -441,7 +569,7 @@ export class BrowserDeskBackend implements DeskBackend {
     const taken = new Set([...this.desks.values()].map((d) => d.page));
     const spare = context.pages().find((p) => !p.isClosed() && !taken.has(p));
     const page = spare ?? (await context.newPage());
-    const desk: DeskPage = { page, refAttr: null };
+    const desk: DeskPage = { page, refAttr: null, nextRef: 1 };
     this.desks.set(deskId, desk);
     page.on("close", () => {
       if (this.desks.get(deskId)?.page === page) this.desks.delete(deskId);
@@ -475,6 +603,18 @@ export class BrowserDeskBackend implements DeskBackend {
         "a browser desk has no windows; use a ref or a point",
       );
     }
+    if (target.by === "selector") {
+      return {
+        kind: "locator",
+        locator: await this.resolveSelector(desk, target),
+      };
+    }
+    if (target.by !== "ref") {
+      throw new ActionError(
+        "UNSUPPORTED_ON_DESK",
+        `a browser desk cannot resolve a ${target.by} target`,
+      );
+    }
     const selector = desk.refAttr
       ? refSelector(desk.refAttr, target.ref)
       : null;
@@ -493,6 +633,628 @@ export class BrowserDeskBackend implements DeskBackend {
       );
     }
     return { kind: "locator", locator };
+  }
+
+  // ---- desk contract v3 (P2-05b) -------------------------------------------
+
+  /** Run the in-page v3 helper over every element a locator matches. */
+  private pageOp(locator: Locator, args: PageV3Args): Promise<PageV3Result> {
+    return locator.evaluateAll(deskPageV3, args);
+  }
+
+  /** Describe elements as matches, handing out refs (see `page-v3.ts`). */
+  private async describe(
+    desk: DeskPage,
+    locator: Locator,
+    options: {
+      fresh: boolean;
+      max: number;
+      roleHint?: string | null;
+      withSelector?: boolean;
+    },
+  ): Promise<DeskMatch[]> {
+    const fresh = options.fresh || desk.refAttr === null;
+    const attr = fresh
+      ? newRefAttribute()
+      : (desk.refAttr ?? newRefAttribute());
+    const result = await this.pageOp(locator, {
+      op: "describe",
+      attr,
+      previousAttr: fresh ? desk.refAttr : null,
+      start: fresh ? 1 : desk.nextRef,
+      max: options.max,
+      roleHint: options.roleHint ?? null,
+      withSelector: options.withSelector ?? false,
+    });
+    if (result.op !== "describe") return [];
+    desk.refAttr = attr;
+    desk.nextRef = result.next;
+    return result.matches;
+  }
+
+  /**
+   * Resolve a css selector to exactly one element. Zero or several matches
+   * are `TARGET_NOT_FOUND` with `detail.matches`, and the candidates (up to
+   * five) when there are several (contract section 4). Nothing is acted on.
+   */
+  private async resolveSelector(
+    desk: DeskPage,
+    target: DeskSelectorTarget,
+  ): Promise<Locator> {
+    const problem = selectorScopeProblem(target, await desk.page.title());
+    if (problem)
+      throw new ActionError("TARGET_NOT_FOUND", problem, { matches: 0 });
+    const locator = this.selectorLocatorOrThrow(desk.page, target);
+    const count = await this.countOrThrow(locator);
+    if (count === 1) return locator;
+    if (count === 0) {
+      throw new ActionError(
+        "TARGET_NOT_FOUND",
+        "no element on the page matches the selector",
+        { matches: 0 },
+      );
+    }
+    const candidates = await this.describe(desk, locator, {
+      fresh: false,
+      max: BROWSER_LIMITS.maxCandidates,
+      roleHint: target.path[target.path.length - 1]?.role ?? null,
+    });
+    throw new ActionError(
+      "TARGET_NOT_FOUND",
+      `${count} elements on the page match the selector`,
+      { matches: count, candidates },
+    );
+  }
+
+  private selectorLocatorOrThrow(
+    page: Page,
+    target: DeskSelectorTarget,
+  ): Locator {
+    try {
+      return selectorLocator(page, target);
+    } catch (err) {
+      if (err instanceof SelectorError)
+        throw new ActionError("TARGET_NOT_FOUND", err.message, { matches: 0 });
+      throw err;
+    }
+  }
+
+  /** `locator.count()`, with an invalid stored css reported as not found. */
+  private async countOrThrow(locator: Locator): Promise<number> {
+    try {
+      return await locator.count();
+    } catch (err) {
+      if (isTimeout(err)) throw err;
+      throw new ActionError(
+        "TARGET_NOT_FOUND",
+        `the selector cannot be used: ${shortMessage(err)}`,
+        { matches: 0 },
+      );
+    }
+  }
+
+  /**
+   * One element for a v3 action: a ref, a selector or the element at a point.
+   * Unlike the version 2 resolution, every refusal carries `detail.matches`.
+   */
+  private async resolveElement(
+    desk: DeskPage,
+    target: DeskTarget,
+  ): Promise<Locator> {
+    switch (target.by) {
+      case "selector":
+        return this.resolveSelector(desk, target);
+      case "ref": {
+        const selector = desk.refAttr
+          ? refSelector(desk.refAttr, target.ref)
+          : null;
+        if (!selector) {
+          throw new ActionError(
+            "TARGET_NOT_FOUND",
+            `ref ${target.ref} is unknown; take a snapshot or find first`,
+            { matches: 0 },
+          );
+        }
+        const locator = desk.page.locator(selector);
+        if ((await locator.count()) !== 1 || !(await locator.isVisible())) {
+          throw new ActionError(
+            "TARGET_NOT_FOUND",
+            `ref ${target.ref} is no longer on the page; take a new snapshot`,
+            { matches: 0 },
+          );
+        }
+        return locator;
+      }
+      case "point": {
+        const resolved = await this.resolve(desk, target);
+        if (resolved.kind !== "point") return resolved.locator;
+        return this.elementAtPoint(desk, resolved.x, resolved.y);
+      }
+      case "window":
+        throw new ActionError(
+          "TARGET_NOT_FOUND",
+          "a browser desk has no windows; use a ref, a point or a selector",
+          { matches: 0 },
+        );
+      default:
+        throw new ActionError(
+          "UNSUPPORTED_ON_DESK",
+          `a browser desk cannot resolve a ${target.by} target`,
+        );
+    }
+  }
+
+  /** The element under a page point, given a ref so a locator can reach it. */
+  private async elementAtPoint(
+    desk: DeskPage,
+    x: number,
+    y: number,
+  ): Promise<Locator> {
+    if (desk.refAttr === null) {
+      desk.refAttr = newRefAttribute();
+      desk.nextRef = 1;
+    }
+    const attr = desk.refAttr;
+    const ref = await desk.page.evaluate(
+      (args: { x: number; y: number; attr: string; next: number }) => {
+        const el = document.elementFromPoint(args.x, args.y);
+        if (!el || el === document.documentElement || el === document.body)
+          return null;
+        const existing = el.getAttribute(args.attr);
+        if (existing && /^e\d{1,6}$/.test(existing)) return existing;
+        const value = `e${args.next}`;
+        el.setAttribute(args.attr, value);
+        return value;
+      },
+      { x, y, attr, next: desk.nextRef },
+    );
+    const selector = ref ? refSelector(attr, ref) : null;
+    if (!selector) {
+      throw new ActionError("TARGET_NOT_FOUND", `no element at ${x},${y}`, {
+        matches: 0,
+      });
+    }
+    if (ref === `e${desk.nextRef}`) desk.nextRef++;
+    return desk.page.locator(selector);
+  }
+
+  private async elementState(locator: Locator): Promise<ElementState> {
+    const result = await this.pageOp(locator, { op: "state" });
+    if (result.op !== "state" || !result.state) {
+      throw new ActionError("TARGET_NOT_FOUND", "the element left the page", {
+        matches: 0,
+      });
+    }
+    return result.state;
+  }
+
+  /**
+   * The element's own activation (`HTMLElement.click()`): the direct input of
+   * contract section 5, without moving the pointer.
+   */
+  private async activate(page: Page, locator: Locator): Promise<void> {
+    // The Navigation API's `navigate` event fires synchronously while the
+    // click runs when it starts a navigation (a link, a form, a script that
+    // sets location). Null: the browser has no Navigation API.
+    const navigated = await locator.evaluate((el: Element) => {
+      const nav = (window as Window & { navigation?: EventTarget }).navigation;
+      let fired = false;
+      const onNavigate = () => {
+        fired = true;
+      };
+      nav?.addEventListener("navigate", onNavigate);
+      try {
+        (el as HTMLElement).click();
+      } finally {
+        nav?.removeEventListener("navigate", onNavigate);
+      }
+      return nav ? fired : null;
+    });
+    if (navigated !== false) {
+      await this.navigationAfterActivation(
+        page,
+        navigated === null
+          ? BROWSER_LIMITS.activationNavigationWaitMs
+          : BROWSER_LIMITS.navigationTimeoutMs,
+      );
+    }
+    await this.settle(page);
+  }
+
+  /**
+   * Wait until a navigation the activation started has committed or ended:
+   * the main frame navigated (an error page included), its document request
+   * failed (a redirect the request guard refused), or it was answered 204 or
+   * 205 (no new document). At most
+   * `timeoutMs`. This keeps the next action from racing a navigation still in
+   * flight, and lets `afterNavigationCheck` see where the page went.
+   */
+  private async navigationAfterActivation(
+    page: Page,
+    timeoutMs: number,
+  ): Promise<void> {
+    const main = page.mainFrame();
+    const isMainDocument = (request: Request) =>
+      request.isNavigationRequest() && request.frame() === main;
+    const options = { predicate: isMainDocument, timeout: timeoutMs };
+    const waits: Array<Promise<unknown>> = [
+      page.waitForEvent("framenavigated", {
+        predicate: (frame) => frame === main,
+        timeout: timeoutMs,
+      }),
+      page.waitForEvent("requestfailed", options),
+      // A 204 or 205 answer ends the navigation without a new document.
+      page.waitForEvent("response", {
+        predicate: (response) =>
+          isMainDocument(response.request()) &&
+          (response.status() === 204 || response.status() === 205),
+        timeout: timeoutMs,
+      }),
+    ];
+    // The losers time out later; their rejections are expected.
+    for (const wait of waits) wait.catch(() => undefined);
+    await Promise.race(waits).catch(() => undefined);
+  }
+
+  private async settle(page: Page): Promise<void> {
+    await page.waitForLoadState("domcontentloaded").catch(() => undefined);
+    await this.afterNavigationCheck(page);
+  }
+
+  /** `snapshot` with options: the `desk-tree-v1` format (contract section 5.2). */
+  private async treeSnapshot(
+    desk: DeskPage,
+    action: DeskSnapshotOptions,
+  ): Promise<DeskBackendResult> {
+    const { page } = desk;
+    let root: Locator = page.locator("body");
+    let rooted = false;
+    let window: DeskWindow | undefined;
+    const scope = action.scope;
+    if (scope && "target" in scope) {
+      root = await this.resolveElement(desk, scope.target);
+      rooted = true;
+    } else if (scope) {
+      const title = await page.title();
+      if (
+        scope.app !== undefined ||
+        (scope.title !== undefined &&
+          !titleMatches(scope.title, title, "exact"))
+      ) {
+        return fail("TARGET_NOT_FOUND", "no page matches the snapshot scope", {
+          matches: 0,
+        });
+      }
+      window = this.pageWindow(title);
+    }
+    const attr = newRefAttribute();
+    const result = await this.pageOp(root, {
+      op: "tree",
+      attr,
+      previousAttr: desk.refAttr,
+      maxNodes: clamp(action.maxNodes ?? DEFAULT_TREE_NODES, 1, MAX_TREE_NODES),
+      depth:
+        action.depth === undefined
+          ? null
+          : clamp(action.depth, 1, MAX_TREE_DEPTH),
+      rooted,
+    });
+    if (result.op !== "tree")
+      return fail("DESK_OFFLINE", "the page did not answer");
+    desk.refAttr = attr;
+    desk.nextRef = result.next;
+    const snapshot: DeskTreeSnapshot = {
+      format: "desk-tree-v1",
+      nodes: result.nodes,
+      truncated: result.truncated,
+    };
+    if (window) snapshot.window = window;
+    return { ok: true, snapshot };
+  }
+
+  /** The desk page as a contract window. */
+  private pageWindow(title: string): DeskWindow {
+    const { width, height } = BROWSER_LIMITS.viewport;
+    return {
+      app: "browser",
+      title,
+      bounds: { x: 0, y: 0, w: width, h: height },
+      state: "normal",
+      focused: true,
+    };
+  }
+
+  /** BOFF-17531: retry a screenshot Chromium cannot capture yet. */
+  private async screenshot(page: Page, signal: AbortSignal): Promise<Buffer> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await page.screenshot({
+          type: "png",
+          animations: "disabled",
+          caret: "hide",
+          mask: [page.locator('input[type="password"]')],
+        });
+      } catch (err) {
+        if (
+          attempt >= BROWSER_LIMITS.screenshotRetries ||
+          signal.aborted ||
+          !SCREENSHOT_NOT_READY.test(String(err))
+        )
+          throw err;
+        await sleep(BROWSER_LIMITS.screenshotBackoffMs * (attempt + 1));
+      }
+    }
+  }
+
+  /** The v3 actions (contract section 5). */
+  private async runV3(
+    desk: DeskPage,
+    action: DeskAction,
+  ): Promise<DeskBackendResult> {
+    const { page } = desk;
+    switch (action.type) {
+      case "find": {
+        const max = clamp(action.max ?? DEFAULT_FIND_MAX, 1, MAX_FIND);
+        let locator: Locator;
+        let roleHint: string | null = null;
+        if (action.target.by === "selector") {
+          const problem = selectorScopeProblem(
+            action.target,
+            await page.title(),
+          );
+          if (problem) return { ok: true, matches: [], truncated: false };
+          locator = this.selectorLocatorOrThrow(page, action.target);
+          roleHint =
+            action.target.path[action.target.path.length - 1]?.role ?? null;
+        } else {
+          try {
+            locator = await this.resolveElement(desk, action.target);
+          } catch (err) {
+            // Zero matches is a result for find, not an error.
+            if (err instanceof ActionError && err.code === "TARGET_NOT_FOUND")
+              return { ok: true, matches: [], truncated: false };
+            throw err;
+          }
+        }
+        const count = await this.countOrThrow(locator);
+        if (count === 0) return { ok: true, matches: [], truncated: false };
+        const matches = await this.describe(desk, locator, {
+          fresh: true,
+          max,
+          roleHint,
+          withSelector: true,
+        });
+        return {
+          ok: true,
+          matches: await this.selfResolving(page, matches),
+          truncated: count > max,
+        };
+      }
+
+      case "get": {
+        const locator = await this.resolveElement(desk, action.target);
+        const result = await this.pageOp(locator, {
+          op: "read",
+          what: action.what,
+          attributes: action.attributes ?? null,
+        });
+        return { ok: true, value: result.op === "read" ? result.value : null };
+      }
+
+      case "invoke": {
+        const locator = await this.resolveElement(desk, action.target);
+        await this.activate(page, locator);
+        return { ok: true };
+      }
+
+      case "set_value": {
+        const locator = await this.resolveElement(desk, action.target);
+        const state = await this.elementState(locator);
+        if (state.secret) {
+          return fail(
+            "UNSUPPORTED_ON_DESK",
+            "set_value never fills a password field; use secret_fill",
+          );
+        }
+        if (state.select) {
+          const option = state.options.find(
+            (o) => o.value === action.value || o.label === action.value,
+          );
+          if (!option) {
+            return fail("TARGET_NOT_FOUND", "the list has no such option", {
+              matches: 0,
+            });
+          }
+          await locator.selectOption({ value: option.value });
+        } else if (state.editable) {
+          await locator.fill(action.value);
+        } else {
+          return fail(
+            "UNSUPPORTED_ON_DESK",
+            `a ${state.tag} element does not take a value`,
+          );
+        }
+        await this.settle(page);
+        return { ok: true };
+      }
+
+      case "toggle": {
+        const locator = await this.resolveElement(desk, action.target);
+        const state = await this.elementState(locator);
+        if (state.checked === null) {
+          return fail(
+            "UNSUPPORTED_ON_DESK",
+            `a ${state.tag} element has no on/off state`,
+          );
+        }
+        const wanted = action.state ?? (state.checked === "on" ? "off" : "on");
+        if (wanted !== state.checked) {
+          if (state.radio && wanted === "off") {
+            return fail(
+              "UNSUPPORTED_ON_DESK",
+              "a radio button cannot be switched off; select another one",
+            );
+          }
+          await this.activate(page, locator);
+        }
+        const after =
+          (await locator.count()) === 1
+            ? await this.elementState(locator)
+            : null;
+        return { ok: true, value: after?.checked ?? wanted };
+      }
+
+      case "select": {
+        const locator = await this.resolveElement(desk, action.target);
+        const state = await this.elementState(locator);
+        if (action.item === undefined) {
+          if (state.nativeOption) {
+            await locator.evaluate((el: Element) => {
+              const option = el as HTMLOptionElement;
+              const list = option.closest("select");
+              option.selected = true;
+              list?.dispatchEvent(new Event("input", { bubbles: true }));
+              list?.dispatchEvent(new Event("change", { bubbles: true }));
+            });
+            await this.settle(page);
+          } else {
+            await this.activate(page, locator);
+          }
+          return { ok: true };
+        }
+        if (state.select) {
+          const option = state.options.find((o) => o.label === action.item);
+          if (!option) {
+            return fail("TARGET_NOT_FOUND", "the list has no such item", {
+              matches: 0,
+            });
+          }
+          await locator.selectOption({ value: option.value });
+          await this.settle(page);
+          return { ok: true };
+        }
+        const item = await this.itemIn(page, locator, state, action.item);
+        await this.activate(page, item);
+        return { ok: true };
+      }
+
+      case "expand": {
+        const locator = await this.resolveElement(desk, action.target);
+        const state = await this.elementState(locator);
+        const wanted = action.state ?? "expanded";
+        if (state.expanded === null) {
+          return fail(
+            "UNSUPPORTED_ON_DESK",
+            `a ${state.tag} element does not expand`,
+          );
+        }
+        if (state.expanded !== wanted) {
+          if (state.details) {
+            await locator.evaluate((el: Element, open: boolean) => {
+              const details = (
+                el.tagName.toLowerCase() === "details" ? el : el.parentElement
+              ) as HTMLDetailsElement | null;
+              if (details) details.open = open;
+            }, wanted === "expanded");
+            await this.settle(page);
+          } else {
+            await this.activate(page, locator);
+          }
+        }
+        return { ok: true };
+      }
+
+      case "highlight": {
+        const locator = await this.resolveElement(desk, action.target);
+        const [match] = await this.describe(desk, locator, {
+          fresh: false,
+          max: 1,
+        });
+        await this.pageOp(locator, {
+          op: "highlight",
+          durationMs: clamp(
+            action.durationMs ?? DEFAULT_HIGHLIGHT_MS,
+            1,
+            MAX_HIGHLIGHT_MS,
+          ),
+          tag: HIGHLIGHT_TAG,
+        });
+        return { ok: true, matches: match ? [match] : [] };
+      }
+
+      default:
+        return fail(
+          "UNSUPPORTED_ON_DESK",
+          `a browser desk cannot ${action.type}`,
+        );
+    }
+  }
+
+  /**
+   * The one option named `name` inside a list or combo box: within the
+   * element, else within the element its `aria-controls` or `aria-owns`
+   * names (a combo box keeps its list there).
+   */
+  private async itemIn(
+    page: Page,
+    container: Locator,
+    state: ElementState,
+    name: string,
+  ): Promise<Locator> {
+    const scopes = [
+      container,
+      ...state.controls.map((id) => page.locator(`css=[id=${cssString(id)}]`)),
+    ];
+    for (const scope of scopes) {
+      const items = scope.getByRole("option", { name, exact: true });
+      const count = await items.count();
+      if (count === 1) return items;
+      if (count > 1) {
+        throw new ActionError(
+          "TARGET_NOT_FOUND",
+          `${count} items are named like that`,
+          {
+            matches: count,
+          },
+        );
+      }
+    }
+    throw new ActionError("TARGET_NOT_FOUND", "the list has no such item", {
+      matches: 0,
+    });
+  }
+
+  /**
+   * Keep a match's `selector` only when it finds that element alone through
+   * the same resolution `act` uses (the role engine can read a role
+   * differently from the snapshot's rules).
+   */
+  private async selfResolving(
+    page: Page,
+    matches: DeskMatch[],
+  ): Promise<DeskMatch[]> {
+    const out: DeskMatch[] = [];
+    for (const match of matches) {
+      if (match.selector && !(await this.findsAlone(page, match.selector))) {
+        const kept: DeskMatch = { ...match };
+        delete kept.selector;
+        out.push(kept);
+      } else {
+        out.push(match);
+      }
+    }
+    return out;
+  }
+
+  private async findsAlone(
+    page: Page,
+    selector: DeskSelectorTarget,
+  ): Promise<boolean> {
+    try {
+      return (await selectorLocator(page, selector).count()) === 1;
+    } catch {
+      return false;
+    }
   }
 
   /** Best effort: a page that no longer loads or passes the guard stays blank. */
@@ -526,20 +1288,17 @@ export class BrowserDeskBackend implements DeskBackend {
     desk: DeskPage,
     action: DeskAction,
     deskId: string,
+    signal: AbortSignal,
   ): Promise<DeskBackendResult> {
     const { page } = desk;
     switch (action.type) {
       case "screenshot": {
-        const png = await page.screenshot({
-          type: "png",
-          animations: "disabled",
-          caret: "hide",
-          mask: [page.locator('input[type="password"]')],
-        });
+        const png = await this.screenshot(page, signal);
         return { ok: true, screenshotPng: new Uint8Array(png) };
       }
 
       case "snapshot": {
+        if (hasSnapshotOptions(action)) return this.treeSnapshot(desk, action);
         const attr = newRefAttribute();
         const snapshot: PageSnapshot = await page.evaluate(collectInPage, {
           attr,
@@ -549,6 +1308,7 @@ export class BrowserDeskBackend implements DeskBackend {
           maxValue: SNAPSHOT_LIMITS.maxValue,
         });
         desk.refAttr = attr;
+        desk.nextRef = snapshot.elements.length + 1;
         const text = await page
           .evaluate(() => document.body?.innerText ?? "")
           .catch(() => "");
@@ -673,10 +1433,12 @@ export class BrowserDeskBackend implements DeskBackend {
         await page.goto(action.url, { waitUntil: "domcontentloaded" });
         await this.afterNavigationCheck(page);
         desk.refAttr = null;
+        desk.nextRef = 1;
         return { ok: true, text: `${page.url()}\n${await page.title()}` };
       }
 
       default:
+        if (V3_ACTION_SET.has(action.type)) return this.runV3(desk, action);
         return fail("DESK_OFFLINE", `a browser desk cannot ${action.type}`);
     }
   }

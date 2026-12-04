@@ -33,6 +33,12 @@
  * bar with a Stop button. Stop presses the desk kill switch through the
  * `desk`/`kill` service of `vibe-plugin-desk` (BOFF-16567, BOFF-17996).
  *
+ * Desk contract v3 (P2-05b): `css` selector targets, `find`, `get`,
+ * `invoke`, `set_value`, `toggle`, `select`, `expand`, `highlight`,
+ * `snapshot` options and `capabilities()`. They reach this provider only
+ * through a desk meta built on `@vibecontrols/plugin-sdk` 2026.1203.x or
+ * later; the version 2 actions are unchanged.
+ *
  * `secret_fill` needs a secret store that registers a `DeskSecretResolver`
  * under the `desk-secret` provider type. Without one, `secret_fill` is
  * refused and nothing else changes.
@@ -318,6 +324,8 @@ export default createPlugin;
 export {
   BROWSER_ACTIONS,
   BROWSER_LIMITS,
+  BROWSER_TARGET_KINDS,
+  BROWSER_V3_ACTIONS,
   BrowserDeskBackend,
   DESK_SECRET_PROVIDER_TYPE,
   type DeskSecretResolver,
