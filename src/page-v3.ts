@@ -19,8 +19,7 @@
  * Limits are literals here (the function cannot read module constants): names
  * and class strings 256 characters (the selector string limit), value hints
  * 200, `get` text and values 20,000, `get` attributes 32 names of at most
- * 1,024 characters, 100,000 elements visited by a tree snapshot, 500 options
- * of a native select.
+ * 1,024 characters, 100,000 elements visited by a tree snapshot.
  *
  * Password values never leave the page: no `value` in a match or a tree
  * node, `get` answers null for them, and `attributes` leaves their `value`
@@ -51,9 +50,10 @@ export interface ElementState {
   expanded: "expanded" | "collapsed" | null;
   /** A `<details>` or its `<summary>`: expanded through the `open` property. */
   details: boolean;
-  /** A native `<select>` (its options are listed). */
+  /** A native `<select>`. */
   select: boolean;
-  options: Array<{ value: string; label: string }>;
+  /** Enabled: not `disabled` and not `aria-disabled="true"`. */
+  enabled: boolean;
   /** An `<option>` inside a native `<select>`. */
   nativeOption: boolean;
   /** `aria-controls` / `aria-owns` ids, where a combobox keeps its options. */
@@ -88,8 +88,17 @@ export type PageV3Args =
       op: "read";
       what: DeskGetWhat;
       attributes: string[] | null;
+      /** The desk's current ref attribute, left out of `attributes`. */
+      refAttr: string | null;
     }
   | { op: "state" }
+  | {
+      op: "option";
+      /** The option to pick in a native `<select>`. */
+      text: string;
+      /** Match labels only (`select.item`); else values first, then labels. */
+      labelOnly: boolean;
+    }
   | { op: "highlight"; durationMs: number; tag: string };
 
 export type PageV3Result =
@@ -97,6 +106,8 @@ export type PageV3Result =
   | { op: "tree"; nodes: DeskTreeNode[]; truncated: boolean; next: number }
   | { op: "read"; value: DeskGetValue }
   | { op: "state"; state: ElementState | null }
+  /** The chosen option's value; `matches` counts the options that fit. */
+  | { op: "option"; value: string | null; matches: number }
   | { op: "highlight"; drawn: boolean };
 
 /**
@@ -475,8 +486,9 @@ export function deskPageV3(
           for (const name of names) {
             if (count >= 32) break;
             const lower = name.toLowerCase();
-            // Ref attributes are the desk's own; a secret field's value never leaves.
-            if (lower.startsWith("data-vc-")) continue;
+            // The ref attribute is the desk's own; a secret field's value never leaves.
+            if (args.refAttr !== null && lower === args.refAttr.toLowerCase())
+              continue;
             if (secret && lower === "value") continue;
             const v = el.getAttribute(name);
             if (v === null) continue;
@@ -529,15 +541,6 @@ export function deskPageV3(
                 ? "expanded"
                 : "collapsed"
               : null;
-      const options =
-        tagName === "select"
-          ? Array.from((el as HTMLSelectElement).options)
-              .slice(0, 500)
-              .map((o) => ({
-                value: o.value,
-                label: (o.getAttribute("label") || o.text).trim(),
-              }))
-          : [];
       const controls = ["aria-controls", "aria-owns"]
         .flatMap((a) => (el.getAttribute(a) ?? "").split(/\s+/))
         .filter(Boolean)
@@ -555,11 +558,30 @@ export function deskPageV3(
           expanded,
           details: detailsEl !== null,
           select: tagName === "select",
-          options,
+          enabled: enabledOf(el),
           nativeOption: tagName === "option" && el.closest("select") !== null,
           controls,
         },
       };
+    }
+
+    case "option": {
+      const el = elements[0];
+      if (!el || tagOf(el) !== "select")
+        return { op: "option", value: null, matches: 0 };
+      const options = Array.from((el as HTMLSelectElement).options);
+      if (!args.labelOnly) {
+        const byValue = options.filter((o) => o.value === args.text);
+        if (byValue.length > 0)
+          return { op: "option", value: byValue[0]?.value ?? null, matches: 1 };
+      }
+      const byLabel = options.filter(
+        (o) => (o.getAttribute("label") || o.text).trim() === args.text,
+      );
+      const values = new Set(byLabel.map((o) => o.value));
+      if (byLabel.length === 0 || values.size > 1)
+        return { op: "option", value: null, matches: values.size };
+      return { op: "option", value: byLabel[0]?.value ?? null, matches: 1 };
     }
 
     case "highlight": {

@@ -83,7 +83,26 @@ const FORM = `<!doctype html><html><head><title>Orders - Acme</title></head><bod
 <div role="button" tabindex="0" aria-pressed="false" id="bold">Bold</div>
 <p id="status">Ready</p>
 <a href="/to-private">Leave</a>
+<a href="#more" id="frag">Jump</a>
+<button id="push">Route</button>
+<button id="off" disabled>Off</button>
+<input role="combobox" aria-label="Fruit picker" aria-expanded="false" aria-controls="pop" id="combo">
+<ul id="pop" role="listbox" hidden><li role="option">Banana</li></ul>
 <script>
+  document.getElementById("push").addEventListener("click", () => {
+    history.pushState({}, "", "/form?route=1");
+  });
+  const combo = document.getElementById("combo");
+  const pop = document.getElementById("pop");
+  combo.addEventListener("click", () => {
+    pop.hidden = !pop.hidden;
+    combo.setAttribute("aria-expanded", String(!pop.hidden));
+  });
+  pop.querySelector("li").addEventListener("click", (e) => {
+    combo.value = e.target.textContent;
+    pop.hidden = true;
+    combo.setAttribute("aria-expanded", "false");
+  });
   document.getElementById("save").addEventListener("click", () => {
     document.getElementById("status").textContent = "Saved";
   });
@@ -439,12 +458,20 @@ describe.skipIf(!executable)("browser desk, desk contract v3", () => {
         target: { by: "ref", ref: "e999" },
       });
       expect(nothing.matches).toEqual([]);
+      const uia = await raw({
+        type: "find",
+        target: sel([{ role: "Button" }], { platform: "uia" }),
+      });
+      expect(uia.error?.code).toBe("UNSUPPORTED_ON_DESK");
       const offPage = await act({
         type: "get",
         target: { by: "point", x: 5000, y: 5 },
         what: "name",
       });
-      expect(offPage.error?.code).toBe("TARGET_NOT_FOUND");
+      expect(offPage.error).toMatchObject({
+        code: "TARGET_NOT_FOUND",
+        detail: { matches: 0 },
+      });
     });
   });
 
@@ -580,6 +607,47 @@ describe.skipIf(!executable)("browser desk, desk contract v3", () => {
       expect(
         (await act({ type: "get", target: SAVE, what: "name" })).value,
       ).toBe("Save");
+    });
+
+    test("invoke on a same-document link returns without waiting for a navigation", async () => {
+      await open();
+      for (const name of ["Jump", "Route"]) {
+        const started = Date.now();
+        const target = sel([
+          { role: name === "Jump" ? "link" : "button", name },
+        ]);
+        expect((await act({ type: "invoke", target })).ok).toBe(true);
+        expect(Date.now() - started).toBeLessThan(5_000);
+      }
+    });
+
+    test("pattern actions refuse a disabled element", async () => {
+      await open();
+      const off = sel([{ role: "button", name: "Off" }]);
+      const r = await act({ type: "invoke", target: off });
+      expect(r.error).toMatchObject({
+        code: "TARGET_NOT_FOUND",
+        message: "the element is disabled",
+        detail: { matches: 0, reason: "disabled" },
+      });
+      expect((await act({ type: "expand", target: off })).error?.code).toBe(
+        "TARGET_NOT_FOUND",
+      );
+    });
+
+    test("select opens a collapsed combo box to reach its list", async () => {
+      await open();
+      const combo = sel([{ role: "combobox", name: "Fruit picker" }]);
+      expect(
+        (await act({ type: "select", target: combo, item: "Banana" })).ok,
+      ).toBe(true);
+      expect(await read({ type: "get", target: combo, what: "value" })).toBe(
+        "Banana",
+      );
+      expect(
+        (await act({ type: "select", target: combo, item: "Cherry" })).error
+          ?.code,
+      ).toBe("TARGET_NOT_FOUND");
     });
 
     test("set_value fills text and lists, and refuses passwords and plain elements", async () => {

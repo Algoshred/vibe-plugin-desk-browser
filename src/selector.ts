@@ -15,7 +15,9 @@
  * - `css`: the CSS selector the phase 1 generator stored for the node; the
  *   element must match it as well.
  * - `index`: the 0-based position among the elements that match the node's
- *   other conditions, in document order.
+ *   other conditions under the previous node, in document order. This is
+ *   what the SDK's reference desk (`createMemoryDeskBackend`) does: the
+ *   position counts every match of the node, not each parent's separately.
  *
  * Every condition is exact (document 05 section 3.3): fuzzy, anchor and model
  * methods belong to the engine, and the desk never guesses. The main frame

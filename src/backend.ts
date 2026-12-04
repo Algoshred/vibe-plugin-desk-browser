@@ -59,9 +59,11 @@ import type {
 import {
   chromium,
   type BrowserContext,
+  type Frame,
   type Locator,
   type Page,
   type Request,
+  type Response,
 } from "playwright-core";
 
 import { BrowserIndicator, type DeskIndicatorState } from "./indicator.js";
@@ -159,6 +161,11 @@ export const BROWSER_LIMITS = {
    * waits for a navigation it may have started.
    */
   activationNavigationWaitMs: 250,
+  /**
+   * After a click that starts a navigation to another document, how long to
+   * wait for its document request before deciding the page cancelled it.
+   */
+  navigationStartWaitMs: 1_000,
   /** Candidates listed when a target matches more than one element. */
   maxCandidates: 5,
 } as const;
@@ -307,6 +314,114 @@ const MAX_TREE_NODES = 5_000;
 const MAX_TREE_DEPTH = 64;
 const DEFAULT_HIGHLIGHT_MS = 1_000;
 const MAX_HIGHLIGHT_MS = 3_000;
+
+/**
+ * Follows the main frame's navigation from before an activation to after
+ * it. Listeners are attached first, so a request sent while the click still
+ * runs is not missed.
+ */
+interface NavigationWatch {
+  /**
+   * Resolves when no main-document request started within `startMs`, or when
+   * the one that started has committed (the frame navigated, an error page
+   * included), failed (a redirect the request guard refused) or was answered
+   * 204 or 205 (no new document); at most the navigation timeout, and at once
+   * when `signal` aborts.
+   */
+  settled(startMs: number, signal: AbortSignal): Promise<void>;
+  dispose(): void;
+}
+
+function watchNavigation(page: Page): NavigationWatch {
+  const main = page.mainFrame();
+  const isMainDocument = (request: Request) =>
+    request.isNavigationRequest() && request.frame() === main;
+  let started = false;
+  let ended = false;
+  const wakers = new Set<() => void>();
+  const wake = () => {
+    for (const w of wakers) w();
+  };
+  const onRequest = (request: Request) => {
+    if (isMainDocument(request)) {
+      started = true;
+      wake();
+    }
+  };
+  const onFrame = (frame: Frame) => {
+    if (frame === main && started) {
+      ended = true;
+      wake();
+    }
+  };
+  const onFailed = (request: Request) => {
+    if (isMainDocument(request)) {
+      ended = true;
+      wake();
+    }
+  };
+  const onResponse = (response: Response) => {
+    if (
+      isMainDocument(response.request()) &&
+      (response.status() === 204 || response.status() === 205)
+    ) {
+      ended = true;
+      wake();
+    }
+  };
+  page.on("request", onRequest);
+  page.on("framenavigated", onFrame);
+  page.on("requestfailed", onFailed);
+  page.on("response", onResponse);
+
+  /** Wait until `done()` holds, `ms` passes or `signal` aborts. */
+  const until = (done: () => boolean, ms: number, signal: AbortSignal) =>
+    new Promise<void>((resolve) => {
+      if (done() || signal.aborted) return resolve();
+      const finish = () => {
+        clearTimeout(timer);
+        wakers.delete(check);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const check = () => {
+        if (done()) finish();
+      };
+      const timer = setTimeout(finish, ms);
+      wakers.add(check);
+      signal.addEventListener("abort", finish, { once: true });
+    });
+
+  return {
+    async settled(startMs, signal) {
+      await until(() => started, startMs, signal);
+      if (!started) return;
+      await until(() => ended, BROWSER_LIMITS.navigationTimeoutMs, signal);
+    },
+    dispose() {
+      page.off("request", onRequest);
+      page.off("framenavigated", onFrame);
+      page.off("requestfailed", onFailed);
+      page.off("response", onResponse);
+      wake();
+      wakers.clear();
+    },
+  };
+}
+
+/**
+ * A selector written for another accessibility interface is a request this
+ * desk cannot serve at all, not a missing element. The guard refuses it
+ * first (`selectorPlatforms`); this covers a caller without the guard.
+ */
+function refuseOtherPlatform(target: DeskSelectorTarget): void {
+  if (target.platform !== "css") {
+    throw new ActionError(
+      "UNSUPPORTED_ON_DESK",
+      `a browser desk resolves css selectors, not ${target.platform}`,
+    );
+  }
+}
 
 const clamp = (value: number, low: number, high: number) =>
   Number.isFinite(value)
@@ -681,6 +796,7 @@ export class BrowserDeskBackend implements DeskBackend {
     desk: DeskPage,
     target: DeskSelectorTarget,
   ): Promise<Locator> {
+    refuseOtherPlatform(target);
     const problem = selectorScopeProblem(target, await desk.page.title());
     if (problem)
       throw new ActionError("TARGET_NOT_FOUND", problem, { matches: 0 });
@@ -766,7 +882,13 @@ export class BrowserDeskBackend implements DeskBackend {
         return locator;
       }
       case "point": {
-        const resolved = await this.resolve(desk, target);
+        const resolved = await this.resolve(desk, target).catch(
+          (err: unknown) => {
+            if (err instanceof ActionError && !err.detail)
+              throw new ActionError(err.code, err.message, { matches: 0 });
+            throw err;
+          },
+        );
         if (resolved.kind !== "point") return resolved.locator;
         return this.elementAtPoint(desk, resolved.x, resolved.y);
       }
@@ -830,70 +952,91 @@ export class BrowserDeskBackend implements DeskBackend {
 
   /**
    * The element's own activation (`HTMLElement.click()`): the direct input of
-   * contract section 5, without moving the pointer.
+   * contract section 5, without moving the pointer. When the click starts a
+   * navigation to another document, wait until it commits or ends, so the
+   * next action does not race it and `afterNavigationCheck` sees where the
+   * page went.
    */
-  private async activate(page: Page, locator: Locator): Promise<void> {
-    // The Navigation API's `navigate` event fires synchronously while the
-    // click runs when it starts a navigation (a link, a form, a script that
-    // sets location). Null: the browser has no Navigation API.
-    const navigated = await locator.evaluate((el: Element) => {
-      const nav = (window as Window & { navigation?: EventTarget }).navigation;
-      let fired = false;
-      const onNavigate = () => {
-        fired = true;
-      };
-      nav?.addEventListener("navigate", onNavigate);
-      try {
-        (el as HTMLElement).click();
-      } finally {
-        nav?.removeEventListener("navigate", onNavigate);
+  private async activate(
+    page: Page,
+    locator: Locator,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const watch = watchNavigation(page);
+    try {
+      // The Navigation API's `navigate` event fires while the click runs when
+      // it starts a navigation (a link, a form, a script that sets location).
+      // A same-document one (a fragment, `history.pushState`) has finished by
+      // then. Null: the browser has no Navigation API.
+      const navigated = await locator.evaluate((el: Element) => {
+        // The Navigation API's event type is not in the DOM library this
+        // repository compiles with; only `destination.sameDocument` is read.
+        interface NavigateEvent extends Event {
+          destination?: { sameDocument?: boolean };
+        }
+        const nav = (window as Window & { navigation?: EventTarget })
+          .navigation;
+        const seen: { kind: "none" | "same" | "document" } = { kind: "none" };
+        const onNavigate = (event: Event) => {
+          const same =
+            (event as NavigateEvent).destination?.sameDocument === true;
+          if (!same) seen.kind = "document";
+          else if (seen.kind === "none") seen.kind = "same";
+        };
+        nav?.addEventListener("navigate", onNavigate);
+        try {
+          (el as HTMLElement).click();
+        } finally {
+          nav?.removeEventListener("navigate", onNavigate);
+        }
+        return nav ? seen.kind : null;
+      });
+      if (navigated === "document" || navigated === null) {
+        await watch.settled(
+          navigated === null
+            ? BROWSER_LIMITS.activationNavigationWaitMs
+            : BROWSER_LIMITS.navigationStartWaitMs,
+          signal,
+        );
       }
-      return nav ? fired : null;
-    });
-    if (navigated !== false) {
-      await this.navigationAfterActivation(
-        page,
-        navigated === null
-          ? BROWSER_LIMITS.activationNavigationWaitMs
-          : BROWSER_LIMITS.navigationTimeoutMs,
-      );
+    } finally {
+      watch.dispose();
     }
     await this.settle(page);
   }
 
-  /**
-   * Wait until a navigation the activation started has committed or ended:
-   * the main frame navigated (an error page included), its document request
-   * failed (a redirect the request guard refused), or it was answered 204 or
-   * 205 (no new document). At most
-   * `timeoutMs`. This keeps the next action from racing a navigation still in
-   * flight, and lets `afterNavigationCheck` see where the page went.
-   */
-  private async navigationAfterActivation(
-    page: Page,
-    timeoutMs: number,
-  ): Promise<void> {
-    const main = page.mainFrame();
-    const isMainDocument = (request: Request) =>
-      request.isNavigationRequest() && request.frame() === main;
-    const options = { predicate: isMainDocument, timeout: timeoutMs };
-    const waits: Array<Promise<unknown>> = [
-      page.waitForEvent("framenavigated", {
-        predicate: (frame) => frame === main,
-        timeout: timeoutMs,
-      }),
-      page.waitForEvent("requestfailed", options),
-      // A 204 or 205 answer ends the navigation without a new document.
-      page.waitForEvent("response", {
-        predicate: (response) =>
-          isMainDocument(response.request()) &&
-          (response.status() === 204 || response.status() === 205),
-        timeout: timeoutMs,
-      }),
-    ];
-    // The losers time out later; their rejections are expected.
-    for (const wait of waits) wait.catch(() => undefined);
-    await Promise.race(waits).catch(() => undefined);
+  /** Refuse a disabled element: its activation would do nothing (contract: one enabled element). */
+  private async enabledState(locator: Locator): Promise<ElementState> {
+    const state = await this.elementState(locator);
+    if (!state.enabled) {
+      throw new ActionError("TARGET_NOT_FOUND", "the element is disabled", {
+        matches: 0,
+        reason: "disabled",
+      });
+    }
+    return state;
+  }
+
+  /** The value of the native option to pick, or a TARGET_NOT_FOUND refusal. */
+  private async nativeOption(
+    locator: Locator,
+    text: string,
+    labelOnly: boolean,
+  ): Promise<string> {
+    const result = await this.pageOp(locator, {
+      op: "option",
+      text,
+      labelOnly,
+    });
+    if (result.op === "option" && result.value !== null) return result.value;
+    const matches = result.op === "option" ? result.matches : 0;
+    throw new ActionError(
+      "TARGET_NOT_FOUND",
+      matches > 1
+        ? `${matches} options of the list are labelled like that`
+        : "the list has no such option",
+      { matches },
+    );
   }
 
   private async settle(page: Page): Promise<void> {
@@ -990,6 +1133,7 @@ export class BrowserDeskBackend implements DeskBackend {
   private async runV3(
     desk: DeskPage,
     action: DeskAction,
+    signal: AbortSignal,
   ): Promise<DeskBackendResult> {
     const { page } = desk;
     switch (action.type) {
@@ -998,6 +1142,7 @@ export class BrowserDeskBackend implements DeskBackend {
         let locator: Locator;
         let roleHint: string | null = null;
         if (action.target.by === "selector") {
+          refuseOtherPlatform(action.target);
           const problem = selectorScopeProblem(
             action.target,
             await page.title(),
@@ -1037,19 +1182,21 @@ export class BrowserDeskBackend implements DeskBackend {
           op: "read",
           what: action.what,
           attributes: action.attributes ?? null,
+          refAttr: desk.refAttr,
         });
         return { ok: true, value: result.op === "read" ? result.value : null };
       }
 
       case "invoke": {
         const locator = await this.resolveElement(desk, action.target);
-        await this.activate(page, locator);
+        await this.enabledState(locator);
+        await this.activate(page, locator, signal);
         return { ok: true };
       }
 
       case "set_value": {
         const locator = await this.resolveElement(desk, action.target);
-        const state = await this.elementState(locator);
+        const state = await this.enabledState(locator);
         if (state.secret) {
           return fail(
             "UNSUPPORTED_ON_DESK",
@@ -1057,15 +1204,8 @@ export class BrowserDeskBackend implements DeskBackend {
           );
         }
         if (state.select) {
-          const option = state.options.find(
-            (o) => o.value === action.value || o.label === action.value,
-          );
-          if (!option) {
-            return fail("TARGET_NOT_FOUND", "the list has no such option", {
-              matches: 0,
-            });
-          }
-          await locator.selectOption({ value: option.value });
+          const value = await this.nativeOption(locator, action.value, false);
+          await locator.selectOption({ value });
         } else if (state.editable) {
           await locator.fill(action.value);
         } else {
@@ -1080,7 +1220,7 @@ export class BrowserDeskBackend implements DeskBackend {
 
       case "toggle": {
         const locator = await this.resolveElement(desk, action.target);
-        const state = await this.elementState(locator);
+        const state = await this.enabledState(locator);
         if (state.checked === null) {
           return fail(
             "UNSUPPORTED_ON_DESK",
@@ -1095,7 +1235,7 @@ export class BrowserDeskBackend implements DeskBackend {
               "a radio button cannot be switched off; select another one",
             );
           }
-          await this.activate(page, locator);
+          await this.activate(page, locator, signal);
         }
         const after =
           (await locator.count()) === 1
@@ -1106,7 +1246,7 @@ export class BrowserDeskBackend implements DeskBackend {
 
       case "select": {
         const locator = await this.resolveElement(desk, action.target);
-        const state = await this.elementState(locator);
+        const state = await this.enabledState(locator);
         if (action.item === undefined) {
           if (state.nativeOption) {
             await locator.evaluate((el: Element) => {
@@ -1118,29 +1258,34 @@ export class BrowserDeskBackend implements DeskBackend {
             });
             await this.settle(page);
           } else {
-            await this.activate(page, locator);
+            await this.activate(page, locator, signal);
           }
           return { ok: true };
         }
         if (state.select) {
-          const option = state.options.find((o) => o.label === action.item);
-          if (!option) {
-            return fail("TARGET_NOT_FOUND", "the list has no such item", {
-              matches: 0,
-            });
-          }
-          await locator.selectOption({ value: option.value });
+          const value = await this.nativeOption(locator, action.item, true);
+          await locator.selectOption({ value });
           await this.settle(page);
           return { ok: true };
         }
-        const item = await this.itemIn(page, locator, state, action.item);
-        await this.activate(page, item);
+        let item = await this.itemIn(page, locator, state, action.item);
+        if (!item && state.expanded === "collapsed") {
+          // Most combo boxes show (or build) their list only when open.
+          await this.activate(page, locator, signal);
+          item = await this.itemIn(page, locator, state, action.item);
+        }
+        if (!item) {
+          return fail("TARGET_NOT_FOUND", "the list has no such item", {
+            matches: 0,
+          });
+        }
+        await this.activate(page, item, signal);
         return { ok: true };
       }
 
       case "expand": {
         const locator = await this.resolveElement(desk, action.target);
-        const state = await this.elementState(locator);
+        const state = await this.enabledState(locator);
         const wanted = action.state ?? "expanded";
         if (state.expanded === null) {
           return fail(
@@ -1158,7 +1303,7 @@ export class BrowserDeskBackend implements DeskBackend {
             }, wanted === "expanded");
             await this.settle(page);
           } else {
-            await this.activate(page, locator);
+            await this.activate(page, locator, signal);
           }
         }
         return { ok: true };
@@ -1193,14 +1338,15 @@ export class BrowserDeskBackend implements DeskBackend {
   /**
    * The one option named `name` inside a list or combo box: within the
    * element, else within the element its `aria-controls` or `aria-owns`
-   * names (a combo box keeps its list there).
+   * names (a combo box keeps its list there). Null when there is none;
+   * several are refused.
    */
   private async itemIn(
     page: Page,
     container: Locator,
     state: ElementState,
     name: string,
-  ): Promise<Locator> {
+  ): Promise<Locator | null> {
     const scopes = [
       container,
       ...state.controls.map((id) => page.locator(`css=[id=${cssString(id)}]`)),
@@ -1219,9 +1365,7 @@ export class BrowserDeskBackend implements DeskBackend {
         );
       }
     }
-    throw new ActionError("TARGET_NOT_FOUND", "the list has no such item", {
-      matches: 0,
-    });
+    return null;
   }
 
   /**
@@ -1438,7 +1582,8 @@ export class BrowserDeskBackend implements DeskBackend {
       }
 
       default:
-        if (V3_ACTION_SET.has(action.type)) return this.runV3(desk, action);
+        if (V3_ACTION_SET.has(action.type))
+          return this.runV3(desk, action, signal);
         return fail("DESK_OFFLINE", `a browser desk cannot ${action.type}`);
     }
   }

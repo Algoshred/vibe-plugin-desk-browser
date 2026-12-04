@@ -81,11 +81,19 @@ function matches(elements: Element[], args: PageV3Args): DeskMatch[] {
 
 function read(
   css: string,
-  args: Omit<Extract<PageV3Args, { op: "read" }>, "op">,
+  args: Omit<Extract<PageV3Args, { op: "read" }>, "op" | "refAttr"> & {
+    refAttr?: string | null;
+  },
 ) {
-  const r = deskPageV3(one(css), { op: "read", ...args });
+  const r = deskPageV3(one(css), { op: "read", refAttr: null, ...args });
   if (r.op !== "read") throw new Error("not a read result");
   return r.value;
+}
+
+function option(css: string, text: string, labelOnly = false) {
+  const r = deskPageV3(one(css), { op: "option", text, labelOnly });
+  if (r.op !== "option") throw new Error("not an option result");
+  return r;
 }
 
 function state(css: string): ElementState | null {
@@ -282,7 +290,12 @@ describe("read", () => {
       h: 10,
     });
     expect(
-      deskPageV3([], { op: "read", what: "name", attributes: null }),
+      deskPageV3([], {
+        op: "read",
+        what: "name",
+        attributes: null,
+        refAttr: null,
+      }),
     ).toEqual({ op: "read", value: null });
   });
 
@@ -331,19 +344,24 @@ describe("read", () => {
   test("reads attributes, without the desk's ref attributes", () => {
     render(FORM);
     matches(one("#save"), describeArgs({ attr: "data-vc-zzz" }));
+    win.document.getElementById("save")?.setAttribute("data-vc-id", "42");
     const attrs = read("#save", {
       what: "attributes",
       attributes: null,
+      refAttr: "data-vc-zzz",
     }) as Record<string, string>;
     expect(attrs).toEqual({
       id: "save",
       "data-testid": "save-btn",
       class: "btn primary",
+      // The page's own attribute with a similar name is not the desk's.
+      "data-vc-id": "42",
     });
     expect(
       read("#save", {
         what: "attributes",
         attributes: ["class", "nope", "data-vc-zzz"],
+        refAttr: "data-vc-zzz",
       }),
     ).toEqual({
       class: "btn primary",
@@ -377,12 +395,9 @@ describe("state", () => {
     });
     expect(state("#r1")).toMatchObject({ checked: "off", radio: true });
     expect(state("#bold")).toMatchObject({ checked: "on" });
-    expect(state("#enc")).toMatchObject({
-      select: true,
-      options: [
-        { value: "u", label: "UTF-8" },
-        { value: "a", label: "ANSI" },
-      ],
+    expect(state("#enc")).toMatchObject({ select: true, enabled: true });
+    expect(state("#toolbar button:nth-of-type(3)")).toMatchObject({
+      enabled: false,
     });
     expect(state("#enc option")).toMatchObject({ nativeOption: true });
     expect(state("#menu")).toMatchObject({
@@ -406,6 +421,53 @@ describe("state", () => {
     expect(deskPageV3([], { op: "state" })).toEqual({
       op: "state",
       state: null,
+    });
+  });
+});
+
+describe("option", () => {
+  test("picks a native option by value first, then by an unambiguous label", () => {
+    render(`
+      <select id="s">
+        <option value="2">1</option>
+        <option value="1">2</option>
+        <option value="x">Same</option>
+        <option value="y">Same</option>
+        <option value="z" label="Zed">ignored text</option>
+      </select>
+      ${`<select id="big">${Array.from({ length: 700 }, (_, i) => `<option value="v${i}">L${i}</option>`).join("")}</select>`}
+      <div id="d"></div>`);
+    expect(option("#s", "1")).toEqual({ op: "option", value: "1", matches: 1 });
+    expect(option("#s", "1", true)).toEqual({
+      op: "option",
+      value: "2",
+      matches: 1,
+    });
+    expect(option("#s", "Zed")).toEqual({
+      op: "option",
+      value: "z",
+      matches: 1,
+    });
+    expect(option("#s", "Same")).toEqual({
+      op: "option",
+      value: null,
+      matches: 2,
+    });
+    expect(option("#s", "nope")).toEqual({
+      op: "option",
+      value: null,
+      matches: 0,
+    });
+    // Past the 500th option.
+    expect(option("#big", "L650", true)).toEqual({
+      op: "option",
+      value: "v650",
+      matches: 1,
+    });
+    expect(option("#d", "x")).toEqual({
+      op: "option",
+      value: null,
+      matches: 0,
     });
   });
 });
