@@ -121,6 +121,15 @@ function startSite() {
           `<h1>Account</h1><p id="bal">Balance: 4,200 credits</p>`,
         );
       }
+      if (url.pathname === "/late-button") {
+        // The button is disabled for a moment; a click on it counts in #clicks.
+        return page(
+          "Late button",
+          `<button id="go" disabled onclick="document.getElementById('clicks').textContent = String(Number(document.getElementById('clicks').textContent) + 1)">Go</button>
+           <p id="clicks">0</p>
+           <script>setTimeout(() => { document.getElementById('go').disabled = false; }, 600);</script>`,
+        );
+      }
       if (url.pathname === "/to-private") {
         return new Response(null, {
           status: 302,
@@ -431,6 +440,24 @@ describe.skipIf(!executable)("browser desk with a real browser", () => {
     const r = await act({ type: "focus_window", app: "x" });
     expect(r.error?.code).toBe("DESK_OFFLINE");
   });
+
+  test("a stop while the click waits for its target sends no click (BOFF-18393)", async () => {
+    expect(
+      (await act({ type: "navigate", url: `${base}/late-button` })).ok,
+    ).toBe(true);
+    const ref = await refFor("button", "Go");
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 200);
+    const r = await backend.act(
+      { type: "click", target: { by: "ref", ref } },
+      { deskId: "desk-1", signal: controller.signal },
+    );
+    expect(r).toMatchObject({ ok: false, error: { code: "TIMEOUT" } });
+    await Bun.sleep(800);
+    const after = await act({ type: "snapshot" });
+    expect(after.text ?? "").toContain("0");
+    expect(after.text ?? "").not.toContain("1");
+  }, 60_000);
 
   test("a closed browser is relaunched; a stopped desk refuses", async () => {
     // Simulate a crash: close the context underneath the backend.

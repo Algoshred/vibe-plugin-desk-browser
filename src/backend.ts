@@ -1488,6 +1488,12 @@ export class BrowserDeskBackend implements DeskBackend {
         const target = await this.resolve(desk, action.target);
         const button = action.button ?? "left";
         const clickCount = action.count ?? 1;
+        if (target.kind === "locator") {
+          // Wait until the element can take the click without clicking (a
+          // trial), so a stop while it is still disabled or covered sends
+          // nothing; the click itself then has nothing left to wait for.
+          await target.locator.click({ button, clickCount, trial: true });
+        }
         stopIfAborted(signal);
         if (target.kind === "point")
           await page.mouse.click(target.x, target.y, { button, clickCount });
@@ -1565,8 +1571,15 @@ export class BrowserDeskBackend implements DeskBackend {
       }
 
       case "key": {
+        let sent = 0;
         for (const key of action.keys) {
-          stopIfAborted(signal);
+          if (signal.aborted) {
+            // The keys already sent may have navigated: the page is still
+            // checked before the stop is reported.
+            if (sent > 0) await this.afterNavigationCheck(page);
+            stopIfAborted(signal);
+          }
+          sent += 1;
           try {
             await page.keyboard.press(key);
           } catch (err) {
