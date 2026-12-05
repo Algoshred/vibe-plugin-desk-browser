@@ -288,6 +288,21 @@ class ActionError extends Error {
   }
 }
 
+/**
+ * Throw when the caller's signal fired (the kill switch, the person taking
+ * control, or the caller giving up). Called right before every call that sends
+ * input to the page, so an action resolving its target when it was stopped
+ * never clicks, types or selects afterwards (BOFF-18393).
+ */
+function stopIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw new ActionError(
+      "TIMEOUT",
+      "the action was stopped before it sent input",
+    );
+  }
+}
+
 /** True for a `snapshot` that asks for the v3 tree (any option given). */
 function hasSnapshotOptions(action: DeskSnapshotOptions): boolean {
   return (
@@ -962,6 +977,7 @@ export class BrowserDeskBackend implements DeskBackend {
     locator: Locator,
     signal: AbortSignal,
   ): Promise<void> {
+    stopIfAborted(signal);
     const watch = watchNavigation(page);
     try {
       // The Navigation API's `navigate` event fires while the click runs when
@@ -1205,8 +1221,10 @@ export class BrowserDeskBackend implements DeskBackend {
         }
         if (state.select) {
           const value = await this.nativeOption(locator, action.value, false);
+          stopIfAborted(signal);
           await locator.selectOption({ value });
         } else if (state.editable) {
+          stopIfAborted(signal);
           await locator.fill(action.value);
         } else {
           return fail(
@@ -1249,6 +1267,7 @@ export class BrowserDeskBackend implements DeskBackend {
         const state = await this.enabledState(locator);
         if (action.item === undefined) {
           if (state.nativeOption) {
+            stopIfAborted(signal);
             await locator.evaluate((el: Element) => {
               const option = el as HTMLOptionElement;
               const list = option.closest("select");
@@ -1264,6 +1283,7 @@ export class BrowserDeskBackend implements DeskBackend {
         }
         if (state.select) {
           const value = await this.nativeOption(locator, action.item, true);
+          stopIfAborted(signal);
           await locator.selectOption({ value });
           await this.settle(page);
           return { ok: true };
@@ -1295,6 +1315,7 @@ export class BrowserDeskBackend implements DeskBackend {
         }
         if (state.expanded !== wanted) {
           if (state.details) {
+            stopIfAborted(signal);
             await locator.evaluate((el: Element, open: boolean) => {
               const details = (
                 el.tagName.toLowerCase() === "details" ? el : el.parentElement
@@ -1467,6 +1488,7 @@ export class BrowserDeskBackend implements DeskBackend {
         const target = await this.resolve(desk, action.target);
         const button = action.button ?? "left";
         const clickCount = action.count ?? 1;
+        stopIfAborted(signal);
         if (target.kind === "point")
           await page.mouse.click(target.x, target.y, { button, clickCount });
         else await target.locator.click({ button, clickCount });
@@ -1478,10 +1500,12 @@ export class BrowserDeskBackend implements DeskBackend {
       case "type": {
         if (action.target) {
           const target = await this.resolve(desk, action.target);
+          stopIfAborted(signal);
           if (target.kind === "point")
             await page.mouse.click(target.x, target.y);
           else await target.locator.focus();
         }
+        stopIfAborted(signal);
         await page.keyboard.type(action.text);
         return { ok: true };
       }
@@ -1535,12 +1559,14 @@ export class BrowserDeskBackend implements DeskBackend {
         if (new URL(page.url()).origin !== expected) {
           return fail("ORIGIN_MISMATCH", "the page left the expected origin");
         }
+        stopIfAborted(signal);
         await target.locator.fill(value);
         return { ok: true };
       }
 
       case "key": {
         for (const key of action.keys) {
+          stopIfAborted(signal);
           try {
             await page.keyboard.press(key);
           } catch (err) {
@@ -1558,10 +1584,12 @@ export class BrowserDeskBackend implements DeskBackend {
       case "scroll": {
         if (action.target) {
           const target = await this.resolve(desk, action.target);
+          stopIfAborted(signal);
           if (target.kind === "point")
             await page.mouse.move(target.x, target.y);
           else await target.locator.hover();
         }
+        stopIfAborted(signal);
         await page.mouse.wheel(action.dx, action.dy);
         return { ok: true };
       }
