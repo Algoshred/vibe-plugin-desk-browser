@@ -441,6 +441,39 @@ describe.skipIf(!executable)("browser desk with a real browser", () => {
     expect(r.error?.code).toBe("DESK_OFFLINE");
   });
 
+  test("a stop while the click waits behind an overlay sends no click (BOFF-18393)", async () => {
+    expect(
+      (await act({ type: "navigate", url: `${base}/late-button` })).ok,
+    ).toBe(true);
+    const ref = await refFor("button", "Go");
+    const internal = backend as unknown as {
+      deskPage(id: string): Promise<{ page: Page }>;
+    };
+    const { page: live } = await internal.deskPage("desk-1");
+    // Enabled, but covered: Playwright waits for the overlay to go.
+    await live.evaluate(() => {
+      (window as unknown as { enableGo: () => void }).enableGo();
+      const cover = document.createElement("div");
+      cover.id = "cover";
+      cover.style.cssText =
+        "position:fixed;inset:0;background:transparent;z-index:9";
+      document.body.appendChild(cover);
+    });
+    const controller = new AbortController();
+    const clicking = backend.act(
+      { type: "click", target: { by: "ref", ref } },
+      { deskId: "desk-1", signal: controller.signal },
+    );
+    await Bun.sleep(300);
+    controller.abort();
+    await live.evaluate(() => document.getElementById("cover")?.remove());
+    const r = await clicking;
+    expect(r).toMatchObject({ ok: false, error: { code: "TIMEOUT" } });
+    await Bun.sleep(300);
+    const after = await act({ type: "snapshot" });
+    expect(after.text ?? "").not.toContain("1");
+  }, 60_000);
+
   test("a stop while the click waits for its target sends no click (BOFF-18393)", async () => {
     expect(
       (await act({ type: "navigate", url: `${base}/late-button` })).ok,

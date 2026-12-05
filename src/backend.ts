@@ -303,31 +303,6 @@ function stopIfAborted(signal: AbortSignal): void {
   }
 }
 
-/** How often a click checks whether its target is ready, and for how long at most. */
-const READY_POLL_MS = 100;
-const READY_WAIT_MS = 15_000;
-
-/**
- * Wait until `locator` is visible and enabled, checking the stop signal on
- * every poll (BOFF-18393). Reads state only: no scroll, hover or pointer move
- * happens before the click itself. Past the wait the click's own checks
- * decide.
- */
-async function untilReady(
-  locator: Locator,
-  signal: AbortSignal,
-): Promise<void> {
-  const deadline = Date.now() + READY_WAIT_MS;
-  while (Date.now() < deadline) {
-    stopIfAborted(signal);
-    const ready =
-      (await locator.isVisible().catch(() => false)) &&
-      (await locator.isEnabled({ timeout: READY_POLL_MS }).catch(() => false));
-    if (ready) return;
-    await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
-  }
-}
-
 /** True for a `snapshot` that asks for the v3 tree (any option given). */
 function hasSnapshotOptions(action: DeskSnapshotOptions): boolean {
   return (
@@ -555,6 +530,9 @@ export class BrowserDeskBackend implements DeskBackend {
     } catch (err) {
       if (err instanceof ActionError)
         return fail(err.code, err.message, err.detail);
+      // A Playwright action cancelled by the stop signal (BOFF-18393).
+      if (context.signal.aborted)
+        return fail("TIMEOUT", "the action was stopped before it sent input");
       if (isTimeout(err)) return fail("TIMEOUT", shortMessage(err));
       // Never echo a secret_fill error: Playwright messages can include input.
       if (action.type === "secret_fill")
@@ -1247,10 +1225,10 @@ export class BrowserDeskBackend implements DeskBackend {
         if (state.select) {
           const value = await this.nativeOption(locator, action.value, false);
           stopIfAborted(signal);
-          await locator.selectOption({ value });
+          await locator.selectOption({ value }, { signal });
         } else if (state.editable) {
           stopIfAborted(signal);
-          await locator.fill(action.value);
+          await locator.fill(action.value, { signal });
         } else {
           return fail(
             "UNSUPPORTED_ON_DESK",
@@ -1309,7 +1287,7 @@ export class BrowserDeskBackend implements DeskBackend {
         if (state.select) {
           const value = await this.nativeOption(locator, action.item, true);
           stopIfAborted(signal);
-          await locator.selectOption({ value });
+          await locator.selectOption({ value }, { signal });
           await this.settle(page);
           return { ok: true };
         }
@@ -1513,16 +1491,12 @@ export class BrowserDeskBackend implements DeskBackend {
         const target = await this.resolve(desk, action.target);
         const button = action.button ?? "left";
         const clickCount = action.count ?? 1;
-        if (target.kind === "locator") {
-          // Wait, stoppably and without touching the pointer or the viewport,
-          // until the element is visible and enabled, so a stop while it is
-          // still disabled sends nothing.
-          await untilReady(target.locator, signal);
-        }
         stopIfAborted(signal);
+        // The locator click waits for its target with the stop signal: a stop
+        // while it waits (disabled, covered, animating) sends no click.
         if (target.kind === "point")
           await page.mouse.click(target.x, target.y, { button, clickCount });
-        else await target.locator.click({ button, clickCount });
+        else await target.locator.click({ button, clickCount, signal });
         await page.waitForLoadState("domcontentloaded").catch(() => undefined);
         await this.afterNavigationCheck(page);
         return { ok: true, text: page.url() };
@@ -1534,7 +1508,7 @@ export class BrowserDeskBackend implements DeskBackend {
           stopIfAborted(signal);
           if (target.kind === "point")
             await page.mouse.click(target.x, target.y);
-          else await target.locator.focus();
+          else await target.locator.focus({ signal });
         }
         stopIfAborted(signal);
         await page.keyboard.type(action.text);
@@ -1591,7 +1565,7 @@ export class BrowserDeskBackend implements DeskBackend {
           return fail("ORIGIN_MISMATCH", "the page left the expected origin");
         }
         stopIfAborted(signal);
-        await target.locator.fill(value);
+        await target.locator.fill(value, { signal });
         return { ok: true };
       }
 
@@ -1625,7 +1599,7 @@ export class BrowserDeskBackend implements DeskBackend {
           stopIfAborted(signal);
           if (target.kind === "point")
             await page.mouse.move(target.x, target.y);
-          else await target.locator.hover();
+          else await target.locator.hover({ signal });
         }
         stopIfAborted(signal);
         await page.mouse.wheel(action.dx, action.dy);
