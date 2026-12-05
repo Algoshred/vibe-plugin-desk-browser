@@ -590,6 +590,34 @@ describe.skipIf(!executable)("browser desk, desk contract v3", () => {
       ).toBe("Saved");
     });
 
+    test("a stop while the target resolves sends no input afterwards (BOFF-18393)", async () => {
+      await open();
+      const internal = backend as unknown as {
+        resolveElement: (...args: unknown[]) => Promise<unknown>;
+      };
+      const original = internal.resolveElement.bind(backend);
+      const controller = new AbortController();
+      internal.resolveElement = async (...args: unknown[]) => {
+        const found = await original(...args);
+        controller.abort();
+        return found;
+      };
+      try {
+        const r = await backend.act(
+          { type: "invoke", target: SAVE },
+          { deskId: "desk-1", signal: controller.signal },
+        );
+        expect(r).toMatchObject({ ok: false, error: { code: "TIMEOUT" } });
+      } finally {
+        internal.resolveElement = original;
+      }
+      // The button was never pressed: the status line does not say Saved.
+      const status = await findOne(
+        sel([{ role: "paragraph", css: "#status" }]),
+      );
+      expect(status.name).not.toBe("Saved");
+    });
+
     test("invoke on a link is still held to the URL guard", async () => {
       await open();
       const before = privateHits;

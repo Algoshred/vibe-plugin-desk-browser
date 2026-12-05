@@ -30,7 +30,7 @@ import {
   type DeskActResult,
   type DeskGuard,
 } from "@vibecontrols/plugin-sdk/desk";
-import { chromium } from "playwright-core";
+import { chromium, type Page } from "playwright-core";
 
 import {
   BrowserDeskBackend,
@@ -119,6 +119,15 @@ function startSite() {
         return page(
           "Account",
           `<h1>Account</h1><p id="bal">Balance: 4,200 credits</p>`,
+        );
+      }
+      if (url.pathname === "/late-button") {
+        // The button is disabled for a moment; a click on it counts in #clicks.
+        return page(
+          "Late button",
+          `<button id="go" disabled onclick="document.getElementById('clicks').textContent = String(Number(document.getElementById('clicks').textContent) + 1)">Go</button>
+           <p id="clicks">0</p>
+           <script>window.enableGo = () => { document.getElementById('go').disabled = false; };</script>`,
         );
       }
       if (url.pathname === "/to-private") {
@@ -431,6 +440,67 @@ describe.skipIf(!executable)("browser desk with a real browser", () => {
     const r = await act({ type: "focus_window", app: "x" });
     expect(r.error?.code).toBe("DESK_OFFLINE");
   });
+
+  test("a stop while the click waits behind an overlay sends no click (BOFF-18393)", async () => {
+    expect(
+      (await act({ type: "navigate", url: `${base}/late-button` })).ok,
+    ).toBe(true);
+    const ref = await refFor("button", "Go");
+    const internal = backend as unknown as {
+      deskPage(id: string): Promise<{ page: Page }>;
+    };
+    const { page: live } = await internal.deskPage("desk-1");
+    // Enabled, but covered: Playwright waits for the overlay to go.
+    await live.evaluate(() => {
+      (window as unknown as { enableGo: () => void }).enableGo();
+      const cover = document.createElement("div");
+      cover.id = "cover";
+      cover.style.cssText =
+        "position:fixed;inset:0;background:transparent;z-index:9";
+      document.body.appendChild(cover);
+    });
+    const controller = new AbortController();
+    const clicking = backend.act(
+      { type: "click", target: { by: "ref", ref } },
+      { deskId: "desk-1", signal: controller.signal },
+    );
+    await Bun.sleep(300);
+    controller.abort();
+    await live.evaluate(() => document.getElementById("cover")?.remove());
+    const r = await clicking;
+    expect(r).toMatchObject({ ok: false, error: { code: "TIMEOUT" } });
+    await Bun.sleep(300);
+    const after = await act({ type: "snapshot" });
+    expect(after.text ?? "").not.toContain("1");
+  }, 60_000);
+
+  test("a stop while the click waits for its target sends no click (BOFF-18393)", async () => {
+    expect(
+      (await act({ type: "navigate", url: `${base}/late-button` })).ok,
+    ).toBe(true);
+    const ref = await refFor("button", "Go");
+    const controller = new AbortController();
+    const clicking = backend.act(
+      { type: "click", target: { by: "ref", ref } },
+      { deskId: "desk-1", signal: controller.signal },
+    );
+    // The click is waiting on the disabled button: stop it, then enable the button.
+    await Bun.sleep(300);
+    controller.abort();
+    const internal = backend as unknown as {
+      deskPage(id: string): Promise<{ page: Page }>;
+    };
+    const { page: live } = await internal.deskPage("desk-1");
+    await live.evaluate(() =>
+      (window as unknown as { enableGo: () => void }).enableGo(),
+    );
+    const r = await clicking;
+    expect(r).toMatchObject({ ok: false, error: { code: "TIMEOUT" } });
+    await Bun.sleep(300);
+    const after = await act({ type: "snapshot" });
+    expect(after.text ?? "").toContain("0");
+    expect(after.text ?? "").not.toContain("1");
+  }, 60_000);
 
   test("a closed browser is relaunched; a stopped desk refuses", async () => {
     // Simulate a crash: close the context underneath the backend.
