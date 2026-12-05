@@ -303,6 +303,31 @@ function stopIfAborted(signal: AbortSignal): void {
   }
 }
 
+/** How often a click checks whether its target is ready, and for how long at most. */
+const READY_POLL_MS = 100;
+const READY_WAIT_MS = 15_000;
+
+/**
+ * Wait until `locator` is visible and enabled, checking the stop signal on
+ * every poll (BOFF-18393). Reads state only: no scroll, hover or pointer move
+ * happens before the click itself. Past the wait the click's own checks
+ * decide.
+ */
+async function untilReady(
+  locator: Locator,
+  signal: AbortSignal,
+): Promise<void> {
+  const deadline = Date.now() + READY_WAIT_MS;
+  while (Date.now() < deadline) {
+    stopIfAborted(signal);
+    const ready =
+      (await locator.isVisible().catch(() => false)) &&
+      (await locator.isEnabled({ timeout: READY_POLL_MS }).catch(() => false));
+    if (ready) return;
+    await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
+  }
+}
+
 /** True for a `snapshot` that asks for the v3 tree (any option given). */
 function hasSnapshotOptions(action: DeskSnapshotOptions): boolean {
   return (
@@ -1489,10 +1514,10 @@ export class BrowserDeskBackend implements DeskBackend {
         const button = action.button ?? "left";
         const clickCount = action.count ?? 1;
         if (target.kind === "locator") {
-          // Wait until the element can take the click without clicking (a
-          // trial), so a stop while it is still disabled or covered sends
-          // nothing; the click itself then has nothing left to wait for.
-          await target.locator.click({ button, clickCount, trial: true });
+          // Wait, stoppably and without touching the pointer or the viewport,
+          // until the element is visible and enabled, so a stop while it is
+          // still disabled sends nothing.
+          await untilReady(target.locator, signal);
         }
         stopIfAborted(signal);
         if (target.kind === "point")

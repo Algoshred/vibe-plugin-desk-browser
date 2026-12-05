@@ -30,7 +30,7 @@ import {
   type DeskActResult,
   type DeskGuard,
 } from "@vibecontrols/plugin-sdk/desk";
-import { chromium } from "playwright-core";
+import { chromium, type Page } from "playwright-core";
 
 import {
   BrowserDeskBackend,
@@ -127,7 +127,7 @@ function startSite() {
           "Late button",
           `<button id="go" disabled onclick="document.getElementById('clicks').textContent = String(Number(document.getElementById('clicks').textContent) + 1)">Go</button>
            <p id="clicks">0</p>
-           <script>setTimeout(() => { document.getElementById('go').disabled = false; }, 600);</script>`,
+           <script>window.enableGo = () => { document.getElementById('go').disabled = false; };</script>`,
         );
       }
       if (url.pathname === "/to-private") {
@@ -447,13 +447,23 @@ describe.skipIf(!executable)("browser desk with a real browser", () => {
     ).toBe(true);
     const ref = await refFor("button", "Go");
     const controller = new AbortController();
-    setTimeout(() => controller.abort(), 200);
-    const r = await backend.act(
+    const clicking = backend.act(
       { type: "click", target: { by: "ref", ref } },
       { deskId: "desk-1", signal: controller.signal },
     );
+    // The click is waiting on the disabled button: stop it, then enable the button.
+    await Bun.sleep(300);
+    controller.abort();
+    const internal = backend as unknown as {
+      deskPage(id: string): Promise<{ page: Page }>;
+    };
+    const { page: live } = await internal.deskPage("desk-1");
+    await live.evaluate(() =>
+      (window as unknown as { enableGo: () => void }).enableGo(),
+    );
+    const r = await clicking;
     expect(r).toMatchObject({ ok: false, error: { code: "TIMEOUT" } });
-    await Bun.sleep(800);
+    await Bun.sleep(300);
     const after = await act({ type: "snapshot" });
     expect(after.text ?? "").toContain("0");
     expect(after.text ?? "").not.toContain("1");
