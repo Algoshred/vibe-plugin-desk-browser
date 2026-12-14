@@ -79,5 +79,8 @@
     "README.md",
     "LICENSE",
     "vibe-plugin.sig.json"
-  ]
+  ],
+  "overrides": {
+    "cross-spawn": "^7.1.2"
+  }
 }
