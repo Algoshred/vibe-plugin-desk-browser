@@ -238,3 +238,83 @@ describe("parseAllowedHosts", () => {
     expect(parseAllowedHosts("")).toEqual([]);
   });
 });
+
+describe("blocked hosts (workspace blocked-site list, BOFF-22076)", () => {
+  const resolver = resolveTo({
+    "example.com": ["93.184.216.34"],
+    "news.example.com": ["93.184.216.35"],
+    "bad.example": ["93.184.216.36"],
+    "www.bad.example": ["93.184.216.37"],
+  });
+
+  test("a navigation to a blocked host is refused with no allow-list", async () => {
+    const options = { resolver, blockedHosts: ["bad.example"] };
+    await expect(
+      checkNavigation("https://bad.example/page", options),
+    ).rejects.toThrow("bad.example is blocked for this workspace");
+    await expect(
+      checkNavigation("https://example.com/", options),
+    ).resolves.toBeInstanceOf(URL);
+  });
+
+  test("a wildcard entry blocks subdomains only", async () => {
+    const options = { resolver, blockedHosts: ["*.bad.example"] };
+    await expect(
+      checkNavigation("https://www.bad.example/", options),
+    ).rejects.toBeInstanceOf(GuardError);
+    await expect(
+      checkNavigation("https://bad.example/", options),
+    ).resolves.toBeInstanceOf(URL);
+  });
+
+  test("the block wins over an allow-list that lists the same host", async () => {
+    await expect(
+      checkNavigation("https://news.example.com/", {
+        resolver,
+        allowedHosts: ["*.example.com"],
+        blockedHosts: ["news.example.com"],
+      }),
+    ).rejects.toThrow("blocked for this workspace");
+  });
+
+  test("the block is checked before name resolution", async () => {
+    let lookups = 0;
+    const counting: Resolver = async () => {
+      lookups++;
+      return ["93.184.216.34"];
+    };
+    await expect(
+      checkNavigation("https://bad.example/", {
+        resolver: counting,
+        blockedHosts: ["bad.example"],
+      }),
+    ).rejects.toBeInstanceOf(GuardError);
+    expect(lookups).toBe(0);
+  });
+
+  test("page requests to a blocked host are refused, so in-page links and frames are too", () => {
+    const options = { blockedHosts: ["bad.example", "*.tracker.example"] };
+    expect(quickBlockReason("https://bad.example/x.js", options)).toBe(
+      "bad.example is blocked for this workspace",
+    );
+    expect(
+      quickBlockReason("https://cdn.tracker.example/p.gif", options),
+    ).toContain("blocked for this workspace");
+    expect(quickBlockReason("https://example.com/", options)).toBeNull();
+  });
+
+  test("the block applies even where private networks are allowed (tests)", () => {
+    expect(
+      quickBlockReason("https://bad.example/", {
+        allowPrivateNetwork: true,
+        blockedHosts: ["bad.example"],
+      }),
+    ).toContain("blocked");
+  });
+
+  test("an empty list blocks nothing", () => {
+    expect(
+      quickBlockReason("https://bad.example/", { blockedHosts: [] }),
+    ).toBeNull();
+  });
+});

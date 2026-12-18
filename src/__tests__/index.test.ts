@@ -156,6 +156,29 @@ describe("plugin", () => {
     expect(after.error?.message).toContain("stopped");
   });
 
+  test("hands the allow-list and the blocked-site list to the URL guard (BOFF-22076)", async () => {
+    const plugin = createDeskBrowserPlugin({
+      launch: recordingLauncher().launch,
+    })(profile());
+    const h = host({
+      [DESK_BROWSER_CONFIG.allowedHosts]: "example.com",
+      [DESK_BROWSER_CONFIG.blockedHosts]:
+        "bad.example, *.tracker.example nope_",
+    });
+    await plugin.onServerStart?.({}, h.services);
+    // The guard options are private to the backend; reading them is the only way to
+    // check the configuration reached it without launching a real browser.
+    const backend = h.providers[0]?.provider as unknown as {
+      options: { guard?: { allowedHosts?: string[]; blockedHosts?: string[] } };
+    };
+    expect(backend.options.guard?.allowedHosts).toEqual(["example.com"]);
+    expect(backend.options.guard?.blockedHosts).toEqual([
+      "bad.example",
+      "*.tracker.example",
+    ]);
+    await plugin.onServerStop?.({ reason: "shutdown" });
+  });
+
   test("a launch failure is reported and retried on the next action", async () => {
     let attempts = 0;
     const plugin = createDeskBrowserPlugin({

@@ -67,17 +67,18 @@ The URL guard is the same as the FluidGrids remote browser node's:
 
 Set with `vibe config --set <key>=<value>`:
 
-| Key                                | Default                   | Meaning                                                                            |
-| ---------------------------------- | ------------------------- | ---------------------------------------------------------------------------------- |
-| `desk-browser.executable-path`     | Playwright's Chromium     | Chrome or Chromium binary                                                          |
-| `desk-browser.channel`             | none                      | `chrome`, `msedge`, ... instead of a path                                          |
-| `desk-browser.headless`            | off when a display exists | `on` or `off`                                                                      |
-| `desk-browser.proxy`               | none                      | http(s) proxy URL without credentials. Cloud desks use `http://172.20.0.200:3128`. |
-| `desk-browser.proxy-username`      | none                      | Proxy sign-in user name. A cloud desk uses its desk id.                            |
-| `desk-browser.proxy-password-file` | none                      | File holding the proxy password. A cloud desk uses its egress token.               |
-| `desk-browser.allowed-hosts`       | any public host           | Comma-separated allow-list. `*.example.com` matches subdomains.                    |
-| `desk-browser.sandbox`             | `on`                      | Chromium's sandbox. Only `off` turns it off; see below.                            |
-| `desk-browser.resolve-hosts`       | `on`                      | Resolve each navigation host here. Only `off`, and only with a proxy; see below.   |
+| Key                                | Default                   | Meaning                                                                                                                                                                                                    |
+| ---------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `desk-browser.executable-path`     | Playwright's Chromium     | Chrome or Chromium binary                                                                                                                                                                                  |
+| `desk-browser.channel`             | none                      | `chrome`, `msedge`, ... instead of a path                                                                                                                                                                  |
+| `desk-browser.headless`            | off when a display exists | `on` or `off`                                                                                                                                                                                              |
+| `desk-browser.proxy`               | none                      | http(s) proxy URL without credentials. Cloud desks use `http://172.20.0.200:3128`.                                                                                                                         |
+| `desk-browser.proxy-username`      | none                      | Proxy sign-in user name. A cloud desk uses its desk id.                                                                                                                                                    |
+| `desk-browser.proxy-password-file` | none                      | File holding the proxy password. A cloud desk uses its egress token.                                                                                                                                       |
+| `desk-browser.allowed-hosts`       | any public host           | Comma-separated allow-list. `*.example.com` matches subdomains.                                                                                                                                            |
+| `desk-browser.blocked-hosts`       | none                      | Comma-separated hosts never opened, even when an allow-list lists them; checked on navigations and every page request. `*.example.com` matches subdomains. The workspace blocked-site list on cloud desks. |
+| `desk-browser.sandbox`             | `on`                      | Chromium's sandbox. Only `off` turns it off; see below.                                                                                                                                                    |
+| `desk-browser.resolve-hosts`       | `on`                      | Resolve each navigation host here. Only `off`, and only with a proxy; see below.                                                                                                                           |
 
 ### Host resolution behind the egress proxy
 

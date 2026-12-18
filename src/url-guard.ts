@@ -56,6 +56,13 @@ const BLOCKED_SUFFIXES = [
 export interface GuardOptions {
   /** Hosts the desk may visit; empty means any public host. `*.example.com` matches subdomains. */
   allowedHosts?: readonly string[];
+  /**
+   * Hosts the desk must never open, on top of any allow-list: the workspace's
+   * blocked-site list (BOFF-22076). Same matching as `allowedHosts`, so
+   * `*.example.com` matches subdomains. Checked on every navigation and every
+   * request a page makes, so a link clicked inside a page is refused too.
+   */
+  blockedHosts?: readonly string[];
   /** Name resolution, injectable for tests. */
   resolver?: Resolver;
   /**
@@ -228,6 +235,11 @@ function hostAllowed(host: string, allowed: readonly string[]): boolean {
   });
 }
 
+/** Whether `host` is on the desk's blocked-site list. An empty list blocks nothing. */
+function hostBlocked(host: string, blocked: readonly string[]): boolean {
+  return blocked.length > 0 && hostAllowed(host, blocked);
+}
+
 /**
  * Parse an allow-list from configuration: comma or whitespace separated
  * host names, `*.` prefix for subdomains. Anything else is dropped.
@@ -273,6 +285,9 @@ export async function checkNavigation(
   if (!hostAllowed(host, options.allowedHosts ?? [])) {
     throw new GuardError(`${host} is not on this desk's allow-list`);
   }
+  if (hostBlocked(host, options.blockedHosts ?? [])) {
+    throw new GuardError(`${host} is blocked for this workspace`);
+  }
   if (options.allowPrivateNetwork) return url;
 
   const byName = blockedByName(host);
@@ -313,6 +328,8 @@ export function quickBlockReason(
   if (!WEB_SCHEMES.has(url.protocol))
     return `scheme ${url.protocol} is not allowed`;
   const host = bareHost(url.hostname);
+  if (hostBlocked(host, options.blockedHosts ?? []))
+    return `${host} is blocked for this workspace`;
   if (options.allowPrivateNetwork) return null;
   const byName = blockedByName(host);
   if (byName) return byName;

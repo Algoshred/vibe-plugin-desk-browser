@@ -25,6 +25,10 @@
  *                                 start and checked before each action; when the
  *                                 file changes the browser restarts with it.
  *   desk-browser.allowed-hosts    comma-separated host allow-list, `*.` for subdomains
+ *   desk-browser.blocked-hosts    comma-separated hosts the browser must never open,
+ *                                 `*.` for subdomains: the workspace's blocked-site
+ *                                 list (BOFF-22076). Applies with or without an
+ *                                 allow-list, to navigations and page requests.
  *   desk-browser.sandbox          "on" (default) or "off". Chromium's sandbox; turn it
  *                                 off only where the platform cannot run it (some
  *                                 containers). Any other value keeps it on.
@@ -82,6 +86,7 @@ export const DESK_BROWSER_CONFIG = {
   proxyUsername: "desk-browser.proxy-username",
   proxyPasswordFile: "desk-browser.proxy-password-file",
   allowedHosts: "desk-browser.allowed-hosts",
+  blockedHosts: "desk-browser.blocked-hosts",
   sandbox: "desk-browser.sandbox",
   resolveHosts: "desk-browser.resolve-hosts",
 } as const;
@@ -261,6 +266,9 @@ export function createDeskBrowserPlugin(
           guard: {
             allowedHosts: parseAllowedHosts(
               await read(DESK_BROWSER_CONFIG.allowedHosts),
+            ),
+            blockedHosts: parseAllowedHosts(
+              await read(DESK_BROWSER_CONFIG.blockedHosts),
             ),
             ...(resolveHosts ? {} : { resolveHosts: false }),
           },
